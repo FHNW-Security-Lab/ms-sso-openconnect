@@ -112,6 +112,11 @@ class VPNConnectWorker(QObject):
 
     def _auth_progress(self, event):
         text = event.lower()
+        # Avoid misclassifying low-level diagnostic telemetry (which includes "otp=0")
+        # as active TOTP entry in the tray progress label.
+        if text.startswith(("password-transition-evidence", "transport-evidence")):
+            self.progress.emit(f"auth-trace:{event}")
+            return
         if "clean" in text or "recovery" in text:
             message = "Recovering sign-in with a clean browser session..."
         elif "totp" in text or "otp" in text:
@@ -235,10 +240,15 @@ class VPNConnectWorker(QObject):
                     stopped = self.backend.connect_vpn(**kwargs)
                 except VPNConnectionError as exc:
                     if not exc.retryable:
-                        raise
-                    last_connection_error = self._safe_error(exc)
-                    self.progress.emit(last_connection_error)
-                    stopped = False
+                        if candidate is not None and exc.error_code == "invalid_params":
+                            self.backend.clear_stored_cookies(name)
+                            stopped = False
+                        else:
+                            raise
+                    else:
+                        last_connection_error = self._safe_error(exc)
+                        self.progress.emit(last_connection_error)
+                        stopped = False
                 if sys.platform == "darwin" and stopped:
                     last_connection_error = None
                     first_auth_failure = None

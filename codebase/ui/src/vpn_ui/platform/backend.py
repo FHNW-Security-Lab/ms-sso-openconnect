@@ -120,7 +120,7 @@ class VPNBackend(SharedBackendMixin):
             version = re.fullmatch(
                 r"(\d+)\.(\d+)\.(\d+)(?:[-+][\w.-]+)?", str(result.get("version", "")),
             )
-            if version is None or tuple(map(int, version.groups())) < (1, 2, 0):
+            if version is None or tuple(map(int, version.groups())) < (1, 3, 0):
                 raise MacOSHelperUnavailable(
                     "The installed macOS VPN helper needs an update. Install the latest macOS "
                     "package, then try again. Administrator approval is only required during installation."
@@ -177,8 +177,15 @@ class VPNBackend(SharedBackendMixin):
                 raise MacOSHelperUnavailable(HELPER_UNAVAILABLE_MESSAGE)
             if not result["success"]:
                 raise _connection_error(result)
-            if result["success"] and force:
-                self.clear_stored_cookies()
+            if result["success"]:
+                # The helper stops OpenConnect with SIGTERM, which logs the VPN
+                # session off at the gateway; clear invalidated cached cookies.
+                if force:
+                    self.clear_stored_cookies()
+                else:
+                    active = self.get_active_connection()
+                    if active:
+                        self.clear_stored_cookies(active)
             return result["success"]
 
         def is_connected(self, require_helper: bool = False) -> bool:

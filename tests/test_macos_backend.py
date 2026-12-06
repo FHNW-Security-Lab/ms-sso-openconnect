@@ -31,7 +31,7 @@ def load_backend(platform):
 
 macos = load_backend("darwin")
 linux = load_backend("linux")
-HEALTH = {"pong": True, "version": "1.2.0"}
+HEALTH = {"pong": True, "version": "1.3.0"}
 
 
 def response(result):
@@ -97,6 +97,13 @@ class MacOSBackendTests(unittest.TestCase):
         requests = [json.loads(sock.sent) for sock in sockets]
         self.assertEqual([r["method"] for r in requests], ["ping", "ping", "connect", "status", "disconnect"])
         self.assertEqual(requests[2]["params"]["cookies"], {"webvpn": "fixture"})
+
+    def test_normal_disconnect_clears_active_connection_invalidated_cookie(self):
+        with patch.object(self.backend, "_daemon_request", return_value={"result": {"success": True}}), \
+                patch.object(self.backend, "get_active_connection", return_value="FHNW"), \
+                patch.object(self.backend, "clear_stored_cookies") as clear:
+            self.assertTrue(self.backend.disconnect(force=False))
+        clear.assert_called_once_with("FHNW")
 
     def test_unavailable_helper_never_starts_an_admin_fallback(self):
         for failure in (FileNotFoundError(), PermissionError(), ConnectionRefusedError(), socket.timeout()):
@@ -262,7 +269,7 @@ class MacOSWorkerTests(unittest.TestCase):
         self.assertEqual(self.finished, [(False, self.errors[0])])
 
     def test_legacy_helper_requires_package_update_before_authentication(self):
-        for version in ("1.0.0", "1.1.0", None, "invalid"):
+        for version in ("1.0.0", "1.1.0", "1.2.0", None, "invalid"):
             with self.subTest(version=version):
                 self.errors.clear()
                 self.finished.clear()

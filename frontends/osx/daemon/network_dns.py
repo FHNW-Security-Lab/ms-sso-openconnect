@@ -42,7 +42,7 @@ def _address(value: object) -> str:
 
 
 def _domain(value: object) -> str:
-    text = _text(value).rstrip(".").lower()
+    text = _text(value).strip(".").lower()
     if not text or len(text) > 253 or not all(_DOMAIN_LABEL.fullmatch(label) for label in text.split(".")):
         raise NetworkDNSError("Invalid VPN DNS domain")
     return text
@@ -59,7 +59,7 @@ def _domains(value: object) -> list[str]:
     text = _text(value)
     if not text:
         return []
-    values = [item for item in re.split(r"[, ]+", text) if item]
+    values = [item for item in re.split(r"[, \t]+", text) if item]
     if not values:
         raise NetworkDNSError("Invalid VPN DNS domain list")
     return _unique(_domain(item) for item in values)

@@ -88,10 +88,13 @@ a = Analysis(
         "playwright.async_api",
         "pyotp",
         "core",
+        "core._connect_macos",
         "core.auth",
         "core.config",
         "core.connect",
         "core.cookies",
+        "core.platform_info",
+        "core.totp",
     ],
     hookspath=[],
     hooksconfig={},
@@ -239,6 +242,10 @@ LABEL=com.github.ms-sso-openconnect.daemon
 HELPER=/Library/PrivilegedHelperTools/ms-sso-openconnect/ms-sso-openconnect-daemon
 mkdir -p /var/run/ms-sso-openconnect
 chmod 755 /var/run/ms-sso-openconnect
+for LEGACY_LABEL in com.github.ms-sso-openconnect-ui.helper com.github.ms-sso-vpn-daemon; do
+    launchctl bootout "system/$LEGACY_LABEL" 2>/dev/null || true
+    rm -f "/Library/LaunchDaemons/$LEGACY_LABEL.plist"
+done
 launchctl bootout "system/$LABEL" 2>/dev/null || true
 if ! launchctl bootstrap system "/Library/LaunchDaemons/$LABEL.plist"; then
     echo "Unable to start the VPN helper. Re-run this installer to repair it." >&2
@@ -353,6 +360,9 @@ productbuild \
     --package-path "$BUILD_DIR" \
     --resources "$BUILD_DIR/installer-resources" \
     "$DIST_DIR/MS-SSO-OpenConnect-${VERSION}-macos-$(uname -m).pkg"
+
+# Remove the staging .app copy so LaunchServices/Spotlight only see /Applications.
+rm -rf "$PKG_ROOT/Applications/MS SSO OpenConnect.app"
 
 echo ""
 echo "=== Build Complete ==="

@@ -1,5 +1,7 @@
 """Main application controller for VPN UI."""
 
+import os
+from pathlib import Path
 import sys
 import time
 from typing import Optional
@@ -26,6 +28,43 @@ from vpn_ui.worker import (
     create_disconnect_thread,
     sanitize_failure,
 )
+
+
+UI_LOG_MAX_BYTES = 131072
+
+
+def _default_ui_log_path() -> Path:
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Logs" / "ms-sso-openconnect-ui.log"
+    state_home = os.environ.get("XDG_STATE_HOME", "").strip()
+    base = Path(state_home) if state_home else (Path.home() / ".local" / "state")
+    return base / "ms-sso-openconnect" / "ui.log"
+
+
+def _append_ui_log(tag: str, message: str, *, log_path: Optional[Path] = None) -> None:
+    """Append a privacy-safe, sanitized UI event line for diagnosing GUI runs."""
+    if log_path is None and (
+        os.environ.get("QT_QPA_PLATFORM") == "offscreen"
+        or "unittest" in sys.modules
+    ):
+        return
+    try:
+        path = log_path or _default_ui_log_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.exists() and path.stat().st_size > UI_LOG_MAX_BYTES:
+            try:
+                path.replace(path.with_suffix(".log.1"))
+            except OSError:
+                pass
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        safe_msg = sanitize_failure(message)
+        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            os.write(fd, f"{stamp} [{tag}] {safe_msg}\n".encode("utf-8", errors="replace"))
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
 
 
 class VPNApplication:
@@ -282,12 +321,16 @@ class VPNApplication:
         Args:
             message: Progress message
         """
+        if message.startswith("auth-trace:"):
+            _append_ui_log("Auth", message[len("auth-trace:"):])
+            return
         message = sanitize_failure(message)
         if not self._disconnecting:
             if message.startswith(("Connection lost", "Authenticating", "Establishing")):
                 self.tray.set_status(STATUS_CONNECTING, self._current_connection)
             self.tray.set_progress(message)
         print(f"[Progress] {message}")
+        _append_ui_log("Progress", message)
 
     def _cleanup_worker_thread(self) -> None:
         thread = self._worker_thread
@@ -392,6 +435,7 @@ class VPNApplication:
         self.tray.set_status(STATUS_CONNECTED, name)
         self.notifications.connected(name)
         self.backend.save_active_connection(name)
+        _append_ui_log("Connected", f"Connected to {name}")
 
     def _on_number_match(self, number: str) -> None:
         if self._disconnecting or self._quitting:
@@ -476,7 +520,9 @@ class VPNApplication:
         if self._disconnecting:
             return
         self._report_error(error, connection_name=self._current_connection)
-        print(f"[Error] {sanitize_failure(error)}")
+        safe = sanitize_failure(error)
+        print(f"[Error] {safe}")
+        _append_ui_log("Error", safe)
 
     def _quit(self) -> None:
         needs_disconnect = self.backend.is_connected() or (

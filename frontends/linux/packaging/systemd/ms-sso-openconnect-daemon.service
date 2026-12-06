@@ -1,0 +1,16 @@
+[Unit]
+Description=MS SSO OpenConnect Privileged VPN Helper
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/libexec/ms-sso-openconnect-daemon
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=30
+RuntimeDirectory=ms-sso-openconnect
+RuntimeDirectoryMode=0755
+
+[Install]
+WantedBy=multi-user.target

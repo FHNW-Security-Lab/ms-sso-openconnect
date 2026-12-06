@@ -145,6 +145,19 @@ class DaemonConnectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(process.signals, [signal.SIGTERM])
         self.network['cleanup_session'].assert_called_once()
 
+    async def test_fast_openconnect_exit_during_bind_is_retryable_exit_not_network_failure(self):
+        self.network['bind_session'].side_effect = daemon_module.network_policy.NetworkPolicyError('defunct')
+        process = Process(b'Got inappropriate HTTP CONNECT response: HTTP/1.1 401 Unauthorized\nCookie was rejected by server; exiting.\n', exit_status=2)
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            result, captured = await self.connect(process=process)
+        self.assertEqual(result['error_code'], 'openconnect_exit')
+        self.assertEqual(result['exit_status'], 2)
+        self.assertTrue(result['retryable'])
+        self.assertIn('cookie_rejected', stdout.getvalue())
+        self.assertNotIn('private-session', stdout.getvalue())
+        self.assertFalse(any(arg.startswith('--user=') for arg in captured['argv']))
+
     async def test_unexpected_exit_restores_network_without_ui_polling(self):
         process = Process()
         result, _ = await self.connect(process=process)

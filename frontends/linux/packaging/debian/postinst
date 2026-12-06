@@ -14,7 +14,8 @@ case "${1:-}" in
             python3 -m venv --system-site-packages "$INSTALL_DIR/venv"
         fi
         # Enable distro packages in environments created by releases <= 2.0.0.
-        sed -i 's/include-system-site-packages = false/include-system-site-packages = true/' "$INSTALL_DIR/venv/pyvenv.cfg"
+        sed -i.bak 's/include-system-site-packages = false/include-system-site-packages = true/' "$INSTALL_DIR/venv/pyvenv.cfg"
+        rm -f "$INSTALL_DIR/venv/pyvenv.cfg.bak"
         # Old releases installed vpn_ui in site-packages. The dpkg-owned source
         # is now used directly, so remove stale copies before checking imports.
         "$INSTALL_DIR/venv/bin/python" -m pip uninstall -y ms-sso-openconnect-ui >/dev/null 2>&1 || true
@@ -34,6 +35,12 @@ case "${1:-}" in
         fi
         # Check the actual launcher imports without opening a GUI or a VPN.
         PYTHONPATH="$INSTALL_DIR/src:$INSTALL_DIR" "$INSTALL_DIR/venv/bin/python" -c 'import PyQt6.QtWidgets, keyring, core, vpn_ui'
+        # Enable and start the root VPN helper service when running under systemd
+        # so runtime connections and disconnects require no password prompts.
+        if [ "$(id -u)" = "0" ] && [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+            systemctl daemon-reload || true
+            systemctl enable --now ms-sso-openconnect-daemon.service || true
+        fi
         ;;
 esac
 

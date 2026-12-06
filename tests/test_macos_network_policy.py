@@ -15,6 +15,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "frontends/osx/daemon"))
 import network_policy as policy
 sys.path.pop(0)
+REAL_PROCESS_INFO = policy._process_info
 
 
 class FakeNetwork:
@@ -342,6 +343,98 @@ class NetworkPolicyTests(unittest.TestCase):
         with patch.object(policy, "_locked", side_effect=AssertionError("Status must not lock")):
             self.assertTrue(policy.session_ready(self.token))
             self.assertIsNone(policy.session_failure(self.token))
+
+    def test_large_cisco_split_routes_and_empty_netaddr_are_accepted(self):
+        extra = {"INTERNAL_IP4_NETMASK": "255.255.255.0", "INTERNAL_IP4_NETMASKLEN": "24",
+                 "INTERNAL_IP4_NETADDR": "", "CISCO_SPLIT_INC": "300"}
+        for idx in range(300):
+            extra[f"CISCO_SPLIT_INC_{idx}_ADDR"] = f"10.{idx // 256}.{idx % 256}.0"
+            extra[f"CISCO_SPLIT_INC_{idx}_MASKLEN"] = "24"
+            extra[f"CISCO_SPLIT_INC_{idx}_MASK"] = "255.255.255.0"
+        self.connect(**extra)
+
+    def test_ipv6_outer_gateway_and_full_ipv6_tunnel_recover_from_broken_vpnc_script(self):
+        # Simulate real macOS netstat -rn -f inet6 with unscoped en0 default + scoped utun defaults,
+        # where Homebrew's vpnc-script fails to add the /128 gateway route and fails to switch default IPv6.
+        routes = {}
+
+        def fake_run(argv, **kwargs):
+            if argv[0] == "/usr/sbin/netstat":
+                rows = [
+                    "Destination Gateway Flags Netif Expire",
+                    "default fe80::52e6:36ff:fe6b:54ff%en0 UGcg en0",
+                    "default fe80::%utun0 UGcIg utun0",
+                ]
+                flag_map = {"UP": "U", "GATEWAY": "G", "REJECT": "R", "STATIC": "S",
+                            "PROTO1": "1", "PROTO2": "2", "HOST": "H"}
+                for route in routes.values():
+                    flags = "".join(flag_map[f] for f in sorted(route["flags"]) if f in flag_map)
+                    rows.append(f"{route['prefix']} {route['gateway']} {flags} {route['interface']}")
+                return subprocess.CompletedProcess(argv, 0, "\n".join(rows), "")
+            if argv[0] != policy.ROUTE:
+                # Base vpnc-script succeeds for IPv4 but leaves IPv6 unconfigured.
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            if argv[2] == "add":
+                if "-host" in argv:
+                    addr, gw = argv[5], argv[6]
+                    prefix = f"{addr}/128"
+                    routes[prefix] = {"prefix": prefix, "gateway": gw, "interface": "en0",
+                                      "flags": {"UP", "GATEWAY", "HOST", "STATIC", "PROTO1", "PROTO2"}}
+                elif "-interface" in argv:
+                    prefix, iface = argv[5], argv[7]
+                    routes[prefix] = {"prefix": prefix, "gateway": iface, "interface": iface,
+                                      "flags": {"UP", "STATIC", "PROTO1", "PROTO2"}}
+                else:
+                    prefix = argv[5]
+                    routes[prefix] = {"prefix": prefix, "gateway": "::1", "interface": "lo0",
+                                      "flags": {"UP", "GATEWAY", "STATIC", "REJECT", "PROTO1", "PROTO2"}}
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            if argv[2] == "delete":
+                key = argv[5] + "/128" if "-host" in argv else argv[5]
+                routes.pop(key, None)
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            # route -n get
+            version = 6 if argv[3] == "-inet6" else 4
+            addr = ipaddress.ip_address(argv[4])
+            if version == 4:
+                output = "destination: default\nmask: default\ngateway: 10.1.2.3\ninterface: utun4\nflags: <UP,GATEWAY>\n"
+                return subprocess.CompletedProcess(argv, 0, output, "")
+            matching = [r for p, r in routes.items() if addr in ipaddress.ip_network(p)]
+            if matching:
+                r = max(matching, key=lambda v: ipaddress.ip_network(v["prefix"]).prefixlen)
+                net = ipaddress.ip_network(r["prefix"])
+                output = (f"destination: {net.network_address}\nmask: {net.netmask}\n"
+                          f"gateway: {r['gateway']}\ninterface: {r['interface']}\n"
+                          f"flags: <{','.join(sorted(r['flags']))}>\n")
+            else:
+                output = "destination: default\nmask: default\ngateway: fe80::52e6:36ff:fe6b:54ff%en0\ninterface: en0\nflags: <UP,GATEWAY>\n"
+            return subprocess.CompletedProcess(argv, 0, output, "")
+
+        with patch.object(policy, "_run", fake_run):
+            # Case 1: IPv6 outer gateway + IPv4-only full tunnel
+            self.connect(VPNGATEWAY="2001:db8::10")
+            self.assertIn("2001:db8::10/128", routes)
+            self.assertEqual(routes["2001:db8::10/128"]["gateway"], "fe80::52e6:36ff:fe6b:54ff%en0")
+            self.assertIn("::/1", routes)
+            self.assertIn("8000::/1", routes)
+            self.assertEqual(self.script(reason="disconnect"), 0)
+            self.assertEqual(routes, {})
+
+            # Case 2: IPv6 outer gateway + dual-stack full IPv6 tunnel
+            self.connect(VPNGATEWAY="2001:db8::10", INTERNAL_IP6_ADDRESS="fd00::123")
+            self.assertIn("2001:db8::10/128", routes)
+            self.assertEqual(routes["::/1"]["interface"], "utun4")
+            self.assertEqual(routes["8000::/1"]["interface"], "utun4")
+            self.assertEqual(self.script(reason="disconnect"), 0)
+            self.assertEqual(routes, {})
+
+    def test_ps_uses_wide_flag_and_treats_defunct_as_dead(self):
+        def fake_ps(argv, **kwargs):
+            self.assertIn("-ww", argv)
+            return subprocess.CompletedProcess(argv, 0, "    0 1234 Sat Dec  5 22:49:18 2026     <defunct>\n", "")
+
+        with patch.object(policy, "_run", fake_ps):
+            self.assertIsNone(REAL_PROCESS_INFO(99999))
 
 
 if __name__ == "__main__":

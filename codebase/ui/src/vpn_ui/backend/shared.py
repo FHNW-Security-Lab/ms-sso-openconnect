@@ -37,7 +37,9 @@ def _setup_system_venv():
             resources_dir = executable_dir.parent / "Resources"
             browsers_dir = resources_dir / "browsers"
             if browsers_dir.exists():
-                os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", str(browsers_dir))
+                # A frozen .app bundles a Playwright wheel matched to its own
+                # Resources/browsers directory; always prefer it over stale env paths.
+                os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(browsers_dir)
         return
 
     venv_paths = [SYSTEM_VENV]

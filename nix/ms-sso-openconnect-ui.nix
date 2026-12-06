@@ -62,7 +62,13 @@ python3Packages.buildPythonApplication rec {
       $out/share/icons/hicolor/scalable/apps/ms-sso-openconnect-ui.svg
     install -Dm644 ${../frontends/linux/packaging/polkit/org.openconnect.policy} \
       $out/share/polkit-1/actions/org.openconnect.policy
+    install -Dm755 ${../frontends/linux/daemon/vpn_daemon.py} \
+      $out/libexec/ms-sso-openconnect-daemon
+    install -Dm644 ${../frontends/linux/packaging/systemd/ms-sso-openconnect-daemon.service} \
+      $out/lib/systemd/system/ms-sso-openconnect-daemon.service
 
+    substituteInPlace $out/lib/systemd/system/ms-sso-openconnect-daemon.service \
+      --replace /usr/libexec/ms-sso-openconnect-daemon $out/libexec/ms-sso-openconnect-daemon
     substituteInPlace $out/share/polkit-1/actions/org.openconnect.policy \
       --replace /usr/sbin/openconnect ${lib.getExe' openconnect "openconnect"}
   '';

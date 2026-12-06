@@ -32,6 +32,14 @@ class Process:
 
 
 class LifecycleTests(unittest.TestCase):
+    def setUp(self):
+        platform_patch = patch.object(sys, 'platform', 'linux')
+        platform_patch.start()
+        self.addCleanup(platform_patch.stop)
+        daemon_patch = patch.object(connect, '_linux_daemon_available', return_value=False)
+        daemon_patch.start()
+        self.addCleanup(daemon_patch.stop)
+
     def test_full_cookie_config_is_private_and_unlimited(self):
         header = connect.build_anyconnect_cookie_header({
             'webvpn': 'x' * 100000, 'other': 'session', 'SAMLResponse': 'assertion',
@@ -137,6 +145,10 @@ class WorkerTests(unittest.TestCase):
         self.backend.get_connection.return_value = {}
         self.backend.get_stored_cookies.return_value = None
         self.backend.do_saml_auth.return_value = {'webvpn': 'session'}
+        self.backend.is_connected.return_value = False
+        platform_patch = patch.object(sys, 'platform', 'linux')
+        platform_patch.start()
+        self.addCleanup(platform_patch.stop)
         self.worker = VPNConnectWorker(self.backend, 'work')
         self.messages = []
         self.worker.finished.connect(lambda *args: self.messages.append(args))

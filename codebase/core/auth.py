@@ -1725,6 +1725,48 @@ def _is_usable_input_state(enabled: bool, editable: bool) -> bool:
     return bool(enabled and editable)
 
 
+def _is_visually_interactive_input(candidate) -> bool:
+    """Reject off-screen or invisible autofill trap inputs (e.g. Microsoft moveOffScreen)."""
+    script = """element => {
+        if (!element || !element.isConnected) return false;
+        if (element.getAttribute('aria-hidden') === 'true') return false;
+        if (element.closest && element.closest('[aria-hidden="true"]')) return false;
+        if (element.classList && element.classList.contains('moveOffScreen')) return false;
+        const view = element.ownerDocument && element.ownerDocument.defaultView;
+        const cs = view ? view.getComputedStyle(element) : null;
+        if (cs) {
+            if (
+                cs.display === 'none'
+                || cs.visibility === 'hidden'
+                || cs.visibility === 'collapse'
+            ) {
+                return false;
+            }
+            const opacity = parseFloat(cs.opacity);
+            if (!Number.isNaN(opacity) && opacity <= 0.01) return false;
+        }
+        const rect = element.getBoundingClientRect
+            ? element.getBoundingClientRect()
+            : null;
+        if (rect && (rect.width <= 1 || rect.height <= 1)) return false;
+        if (
+            element.tabIndex === -1
+            && rect
+            && rect.width <= 16
+            && rect.height <= 16
+        ) {
+            return false;
+        }
+        return true;
+    }"""
+    try:
+        return bool(candidate.evaluate(script, timeout=250))
+    except (AttributeError, TypeError):
+        return True
+    except Exception:
+        return False
+
+
 def _fill_totp_code_control(otp_loc, totp_code: str) -> bool:
     """Fill only a currently visible TOTP control; tolerate DOM replacement."""
     try:
@@ -2556,6 +2598,17 @@ def _ui_stall_exception(
     return error_type(message)
 
 
+def _submission_fingerprint_changed(
+    fingerprint_changed: bool,
+    current_ui_fingerprint: Optional[str],
+    form_submission_fingerprint: Optional[str],
+) -> bool:
+    """Return whether the rendered UI differs from the submitted form baseline."""
+    if form_submission_fingerprint is not None:
+        return current_ui_fingerprint != form_submission_fingerprint
+    return bool(fingerprint_changed)
+
+
 def _submission_hard_deadline(
     submitted_at: float,
     auth_deadline: float,
@@ -2939,6 +2992,141 @@ def _get_gp_prelogin(
     return None, None, None
 
 
+def _anyconnect_start_url(vpn_server_raw: str, vpn_server_netloc: str) -> str:
+    """Build the AnyConnect SAML start URL, preserving any explicit tunnel group path."""
+    try:
+        parsed = urllib.parse.urlparse(
+            vpn_server_raw if "://" in vpn_server_raw else f"//{vpn_server_raw}"
+        )
+        raw_path = (parsed.path or "").strip()
+        raw_query = (parsed.query or "").strip()
+    except Exception:
+        raw_path = ""
+        raw_query = ""
+    if raw_path.startswith(("/+CSCOE+/", "/+webvpn+/")):
+        suffix = f"?{raw_query}" if raw_query else ""
+        return f"https://{vpn_server_netloc}{raw_path}{suffix}"
+    group = raw_path.strip("/")
+    if group:
+        tgname = urllib.parse.quote(group, safe="")
+        return f"https://{vpn_server_netloc}/+CSCOE+/saml/sp/login?tgname={tgname}"
+    return f"https://{vpn_server_netloc}/+CSCOE+/saml/sp/login?tgname=DefaultWEBVPNGroup"
+
+
+def _is_valid_anyconnect_webvpn_value(value: Optional[str]) -> bool:
+    text = str(value or "").strip()
+    if len(text) < 16:
+        return False
+    return text.lower() not in {"<deleted>", "deleted", "none", "null", "empty"}
+
+
+def _get_anyconnect_sso_v2_prelogin(
+    vpn_server_netloc: str,
+    tunnel_group: Optional[str] = None,
+    debug: bool = False,
+) -> Optional[dict]:
+    """Query Cisco AnyConnect XML init endpoint to discover SSOv2 SAML login details."""
+    path = f"/{urllib.parse.quote(tunnel_group.strip('/'), safe='/')}" if tunnel_group else "/"
+    url = f"https://{vpn_server_netloc}{path}"
+    body = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<config-auth client="vpn" type="init">\n'
+        '  <version who="vpn">5.1.0</version>\n'
+        '  <device-id>linux-64</device-id>\n'
+        '  <capabilities><auth-method>single-sign-on-v2</auth-method></capabilities>\n'
+        '</config-auth>\n'
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={
+            "User-Agent": "AnyConnect Linux_64 5.1.0",
+            "Content-Type": "application/xml; charset=utf-8",
+            "X-Aggregate-Auth": "1",
+            "X-Transcend-Version": "1",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            xml_text = resp.read(262144).decode("utf-8", errors="replace")
+    except Exception as exc:
+        if debug:
+            print(f"    [DEBUG] AnyConnect XML prelogin unavailable: {exc}")
+        return None
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return None
+    sso_login = (root.findtext(".//sso-v2-login") or "").strip()
+    if not sso_login.startswith("https://"):
+        return None
+    opaque_el = root.find(".//opaque")
+    opaque_xml = ET.tostring(opaque_el, encoding="unicode") if opaque_el is not None else ""
+    auth_el = root.find(".//auth")
+    auth_id = (auth_el.attrib.get("id") if auth_el is not None else "") or "main"
+    token_cookie = (root.findtext(".//sso-v2-token-cookie-name") or "").strip()
+    login_final = (root.findtext(".//sso-v2-login-final") or "").strip()
+    return {
+        "post_url": url,
+        "sso_v2_login": sso_login,
+        "sso_v2_login_final": login_final,
+        "token_cookie_name": token_cookie or "acSamlv2Token",
+        "opaque_xml": opaque_xml,
+        "auth_id": auth_id,
+    }
+
+
+def _exchange_anyconnect_sso_v2_token(
+    prelogin: dict,
+    sso_token: str,
+    debug: bool = False,
+) -> Optional[str]:
+    """Exchange a Cisco SSOv2 token cookie for a usable WebVPN session-token."""
+    if not prelogin or not sso_token:
+        return None
+    escaped_token = (
+        sso_token.replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+    )
+    auth_id = (prelogin.get("auth_id") or "main").replace('"', "")
+    opaque_xml = prelogin.get("opaque_xml") or ""
+    body = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<config-auth client="vpn" type="auth-reply">\n'
+        '  <version who="vpn">5.1.0</version>\n'
+        '  <device-id>linux-64</device-id>\n'
+        f'  {opaque_xml}\n'
+        f'  <auth id="{auth_id}"><sso-token>{escaped_token}</sso-token></auth>\n'
+        '</config-auth>\n'
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        prelogin["post_url"],
+        data=body,
+        headers={
+            "User-Agent": "AnyConnect Linux_64 5.1.0",
+            "Content-Type": "application/xml; charset=utf-8",
+            "X-Aggregate-Auth": "1",
+            "X-Transcend-Version": "1",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            xml_text = resp.read(262144).decode("utf-8", errors="replace")
+    except Exception as exc:
+        if debug:
+            print(f"    [DEBUG] AnyConnect SSOv2 token exchange failed: {exc}")
+        return None
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return None
+    session_token = (root.findtext(".//session-token") or "").strip()
+    return session_token or None
+
+
 def do_saml_auth(
     vpn_server: str,
     username: str,
@@ -3203,9 +3391,17 @@ def do_saml_auth(
     browser_path_candidates = []
     existing_env_browser_path = os.environ.get("PLAYWRIGHT_BROWSERS_PATH")
     if existing_env_browser_path:
-        browser_path_candidates.append(existing_env_browser_path)
+        expanded_env_path = os.path.expanduser(existing_env_browser_path)
+        browser_path_candidates.append(expanded_env_path)
+        if expanded_env_path != existing_env_browser_path:
+            os.environ["PLAYWRIGHT_BROWSERS_PATH"] = expanded_env_path
     if home:
         browser_path_candidates.append(os.path.join(home, ".cache", "ms-playwright"))
+    if sys.platform == "darwin":
+        browser_path_candidates.extend([
+            "/Applications/MS SSO OpenConnect.app/Contents/Resources/browsers",
+            os.path.join(home, "Applications", "MS SSO OpenConnect.app", "Contents", "Resources", "browsers"),
+        ])
     browser_path_candidates.extend([
         "/var/cache/ms-playwright",
         "/opt/ms-playwright",
@@ -3291,13 +3487,13 @@ def do_saml_auth(
                 ],
                 viewport={"width": 1280, "height": 720},
                 user_agent=(
-                    # Match the user's Linux browser. Pretending to be Windows
-                    # makes Microsoft inject Windows Hello/passkey into FHNW's
-                    # proof picker, and its alternate-method link then routes
-                    # back to primary credentials instead of verification code.
+                    # Match a modern Linux browser. Pretending to be Windows or
+                    # macOS makes Microsoft inject platform passkeys into proof
+                    # pickers, routing alternate links back to primary credentials
+                    # instead of verification code.
                     "Mozilla/5.0 (X11; Linux x86_64) "
                     "AppleWebKit/537.36 (KHTML, like Gecko) "
-                    "Chrome/122.0.0.0 Safari/537.36"
+                    "Chrome/134.0.0.0 Safari/537.36"
                 ),
                 # FHNW's German Microsoft flow maps "Auf andere Weise
                 # anmelden" to the primary credential picker. The English
@@ -3318,7 +3514,16 @@ def do_saml_auth(
                 print("    [DEBUG] Retrying Playwright launch after Chromium runtime install")
             context = _launch_context()
         try:
-            context.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined});")
+            context.add_init_script(
+                "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
+                "try { Object.defineProperty(navigator, 'platform', {get: () => 'Linux x86_64'}); } catch (e) {}"
+                "try { if (window.PublicKeyCredential) {"
+                "  PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable = () => Promise.resolve(false);"
+                "  if (PublicKeyCredential.isConditionalMediationAvailable) {"
+                "    PublicKeyCredential.isConditionalMediationAvailable = () => Promise.resolve(false);"
+                "  }"
+                "} } catch (e) {}"
+            )
         except Exception:
             pass
         page = context.pages[0] if context.pages else context.new_page()
@@ -3396,16 +3601,30 @@ def do_saml_auth(
                     vpn_cookies[c["name"]] = c["value"]
             return vpn_cookies
 
-        def _has_usable_auth_artifact(cookies: Optional[dict[str, str]] = None) -> bool:
+        anyconnect_sso_v2: Optional[dict] = None
+        anyconnect_webvpn_seen_at: Optional[float] = None
+
+        def _has_usable_auth_artifact(
+            cookies: Optional[dict[str, str]] = None,
+            *,
+            allow_webvpn_only: bool = False,
+        ) -> bool:
             cookies = cookies or {}
             if protocol == "anyconnect":
+                if anyconnect_sso_v2:
+                    token_name = anyconnect_sso_v2.get("token_cookie_name") or "acSamlv2Token"
+                    if cookies.get(token_name):
+                        return True
                 # OpenConnect's --cookie path cannot use a bare SAMLResponse. It
-                # needs the final Cisco WebVPN session cookies; otherwise the
+                # needs final Cisco WebVPN session cookies; otherwise the
                 # gateway rejects the cookie immediately.
-                return bool(
-                    cookies.get("webvpn")
-                    and (cookies.get("webvpnc") or cookies.get("webvpnaac") or cookies.get("SVPNCOOKIE"))
-                )
+                if cookies.get("webvpn") and (
+                    cookies.get("webvpnc") or cookies.get("webvpnaac") or cookies.get("SVPNCOOKIE")
+                ):
+                    return True
+                if allow_webvpn_only and _is_valid_anyconnect_webvpn_value(cookies.get("webvpn")):
+                    return True
+                return False
             return bool(
                 saml_result.get("prelogin_cookie")
                 or saml_result.get("portal_userauthcookie")
@@ -3415,8 +3634,28 @@ def do_saml_auth(
             )
 
         def _auth_capture_complete() -> bool:
+            nonlocal anyconnect_webvpn_seen_at
             if protocol == "anyconnect":
-                return _has_usable_auth_artifact(_collect_vpn_cookies())
+                vpn_cookies = _collect_vpn_cookies()
+                if _has_usable_auth_artifact(vpn_cookies):
+                    return True
+                # Support tunnel-only Cisco gateways that issue a real webvpn
+                # session token without clientless webvpnc/webvpnaac cookies.
+                if _is_valid_anyconnect_webvpn_value(vpn_cookies.get("webvpn")):
+                    try:
+                        parsed_page = urllib.parse.urlsplit(page.url or "")
+                        on_login_start = "/saml/sp/login" in (parsed_page.path or "").lower()
+                    except Exception:
+                        on_login_start = False
+                    if _is_vpn_url(page.url) and not on_login_start:
+                        now_ts = time.monotonic()
+                        if anyconnect_webvpn_seen_at is None:
+                            anyconnect_webvpn_seen_at = now_ts
+                        if saml_result.get("saml_response") or (now_ts - anyconnect_webvpn_seen_at >= 2.0):
+                            return True
+                else:
+                    anyconnect_webvpn_seen_at = None
+                return False
             return bool(
                 saml_result.get("prelogin_cookie")
                 or saml_result.get("portal_userauthcookie")
@@ -3699,6 +3938,7 @@ def do_saml_auth(
                             candidate.is_enabled(),
                             candidate.is_editable(),
                         )
+                        and _is_visually_interactive_input(candidate)
                     ):
                         return candidate
                 except Exception:
@@ -3756,6 +3996,8 @@ def do_saml_auth(
                         continue
                     input_type = _normalize_text(loc.get_attribute("type"))
                     if input_type in {"hidden", "submit", "button", "checkbox", "radio", "file"}:
+                        continue
+                    if not _is_visually_interactive_input(loc):
                         continue
                     yield loc
                 except Exception:
@@ -4541,15 +4783,16 @@ def do_saml_auth(
                         }
                         return `${globalThis.__msSsoDocumentIdentity}:` +
                             globalThis.__msSsoElementIdentities.get(element);
-                    }"""
+                    }""",
+                    timeout=500,
                 ))
             except Exception:
                 try:
                     fallback = [
-                        control_loc.get_attribute("id") or "",
-                        control_loc.get_attribute("name") or "",
-                        control_loc.get_attribute("type") or "",
-                        control_loc.get_attribute("autocomplete") or "",
+                        control_loc.get_attribute("id", timeout=250) or "",
+                        control_loc.get_attribute("name", timeout=250) or "",
+                        control_loc.get_attribute("type", timeout=250) or "",
+                        control_loc.get_attribute("autocomplete", timeout=250) or "",
                     ]
                     return "fallback:" + hashlib.sha256(
                         json.dumps(fallback, separators=(",", ":")).encode("utf-8")
@@ -4646,6 +4889,7 @@ def do_saml_auth(
                         };
                     }""",
                     list(MICROSOFT_CREDENTIAL_ERROR_MARKERS),
+                    timeout=500,
                 )
             except Exception:
                 return _PasswordControlSecurityEvidence()
@@ -5406,7 +5650,7 @@ def do_saml_auth(
                 frames=snapshot.failed_frames,
             ) is not None
 
-        def _goto_with_retries(url: str, deadline: float) -> None:
+        def _goto_with_retries(url: str, deadline: float):
             errors = []
             for attempt in range(2):
                 _raise_if_cancelled()
@@ -5414,17 +5658,17 @@ def do_saml_auth(
                 if remaining_ms <= 0:
                     break
                 try:
-                    page.goto(
+                    response = page.goto(
                         url,
                         timeout=min(20000, remaining_ms),
                         wait_until="domcontentloaded",
                     )
                     _wait_until_ready(0.5)
-                    return
+                    return response
                 except Exception as exc:
                     errors.append(exc)
                     if _auth_capture_complete() or _usable_auth_page():
-                        return
+                        return None
                     error_text = str(exc)
                     transient = any(token in error_text for token in (
                         "Timeout",
@@ -5454,12 +5698,48 @@ def do_saml_auth(
                 except Exception:
                     start_url = vpn_url
             elif protocol == "anyconnect":
-                start_url = f"https://{vpn_server_netloc}/+CSCOE+/saml/sp/login?tgname=DefaultWEBVPNGroup"
+                start_url = _anyconnect_start_url(vpn_server_raw, vpn_server_netloc)
             else:
                 start_url = vpn_url
 
             print("  [1/6] Opening SAML portal...")
-            _goto_with_retries(start_url, deadline)
+            initial_response = _goto_with_retries(start_url, deadline)
+            if protocol == "anyconnect":
+                initial_status = getattr(initial_response, "status", 200) if initial_response is not None else 200
+                if initial_status < 400 and _is_vpn_url(page.url):
+                    # Allow client-side JS/meta redirects on the Cisco portal to leave the VPN host.
+                    redirect_deadline = min(deadline, time.monotonic() + 1.0)
+                    while (
+                        time.monotonic() < redirect_deadline
+                        and _is_vpn_url(page.url)
+                        and not _has_usable_auth_artifact(_collect_vpn_cookies(), allow_webvpn_only=True)
+                    ):
+                        _interruptible_pause(0.05)
+                stayed_on_vpn_without_cookies = (
+                    _is_vpn_url(page.url)
+                    and not _has_usable_auth_artifact(_collect_vpn_cookies(), allow_webvpn_only=True)
+                )
+                if initial_status >= 400 or stayed_on_vpn_without_cookies:
+                    # Fallback for modern Cisco ASA/FTD gateways using SSOv2 or
+                    # non-default tunnel groups where /+CSCOE+/saml/sp/login?tgname=DefaultWEBVPNGroup
+                    # does not redirect to the IdP.
+                    try:
+                        parsed_raw = urllib.parse.urlparse(
+                            vpn_server_raw if "://" in vpn_server_raw else f"//{vpn_server_raw}"
+                        )
+                        raw_group = (parsed_raw.path or "").strip("/")
+                        tunnel_group = None if raw_group.startswith(("+CSCOE+", "+webvpn+")) else (raw_group or None)
+                    except Exception:
+                        tunnel_group = None
+                    discovered = _get_anyconnect_sso_v2_prelogin(
+                        vpn_server_netloc, tunnel_group=tunnel_group, debug=debug,
+                    )
+                    if discovered:
+                        anyconnect_sso_v2 = discovered
+                        start_url = discovered["sso_v2_login"]
+                        if debug:
+                            print("    [DEBUG] Falling back to Cisco AnyConnect SSOv2 login URL")
+                        _goto_with_retries(start_url, deadline)
             _report_progress(f"portal-ready host={_page_host()}")
 
             if _prime_gp_microsoft_federation_render(
@@ -7054,9 +7334,14 @@ def do_saml_auth(
                     "password",
                     "password-unknown",
                 }
+                submission_fingerprint_changed = _submission_fingerprint_changed(
+                    fingerprint_changed,
+                    current_ui_fingerprint,
+                    form_submission_fingerprint,
+                )
                 if (
                     password_submission_pending
-                    and fingerprint_changed
+                    and submission_fingerprint_changed
                     and account_state_visible
                 ):
                     raise RuntimeError(
@@ -7068,12 +7353,13 @@ def do_saml_auth(
                         usable_otp_control_progress
                         or number_match_detected
                         or (
-                            fingerprint_changed
+                            submission_fingerprint_changed
                             and (
                                 _page_has_text(list(MICROSOFT_KMSI_MARKERS))
                                 or _page_has_text(
                                     list(MICROSOFT_PASSKEY_REGISTRATION_MARKERS)
                                 )
+                                or usable_passkey_fallback_visible
                                 or _actionable_method_choice_visible()
                                 or _method_picker_context_visible()
                             )
@@ -7085,7 +7371,7 @@ def do_saml_auth(
                         or number_match_detected
                         or password_field_visible
                         or (
-                            fingerprint_changed
+                            submission_fingerprint_changed
                             and (
                                 _page_has_text(list(MICROSOFT_PASSKEY_MARKERS))
                                 or _page_has_text(list(MICROSOFT_KMSI_MARKERS))
@@ -8636,7 +8922,23 @@ def do_saml_auth(
             # Avoid returning only helper metadata without a real auth artifact
             if set(vpn_cookies.keys()) == {"_gateway_ip"}:
                 vpn_cookies = {}
-            if protocol == "anyconnect" and not _has_usable_auth_artifact(vpn_cookies):
+            if protocol == "anyconnect" and anyconnect_sso_v2:
+                token_name = anyconnect_sso_v2.get("token_cookie_name") or "acSamlv2Token"
+                sso_token = vpn_cookies.get(token_name)
+                if sso_token and not _is_valid_anyconnect_webvpn_value(vpn_cookies.get("webvpn")):
+                    exchanged = _exchange_anyconnect_sso_v2_token(
+                        anyconnect_sso_v2, sso_token, debug=debug,
+                    )
+                    if exchanged:
+                        vpn_cookies = {"webvpn": exchanged}
+            if protocol == "anyconnect" and not _has_usable_auth_artifact(
+                vpn_cookies,
+                allow_webvpn_only=bool(
+                    anyconnect_sso_v2
+                    or saml_result.get("saml_response")
+                    or (_is_vpn_url(page.url) and "/saml/sp/login" not in (page.url or "").lower())
+                ),
+            ):
                 _report_progress(f"authentication-incomplete host={_page_host()}")
                 if debug:
                     print(
@@ -8716,7 +9018,7 @@ def do_saml_auth_with_recovery(
     cache_enabled = os.environ.get("MS_SSO_ENABLE_BROWSER_SESSION_CACHE", "").strip().lower() in {
         "1", "true", "yes", "on"
     }
-    if protocol == "anyconnect" and effective_mfa == "totp" and totp_secret and not cache_enabled:
+    if protocol == "anyconnect" and effective_mfa in {"auto", "totp"} and totp_secret and not cache_enabled:
         auth_kwargs["disable_browser_session_cache"] = True
     try:
         return do_saml_auth(**auth_kwargs)

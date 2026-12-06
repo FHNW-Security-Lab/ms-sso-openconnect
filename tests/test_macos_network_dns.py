@@ -148,6 +148,17 @@ class DNSConfigTests(unittest.TestCase):
     def test_no_vpn_dns_produces_no_override(self):
         self.assertIsNone(dns.build_dns_config(environment(INTERNAL_IP4_DNS="")))
 
+    def test_leading_dot_cisco_domains_are_normalized(self):
+        config = dns.build_dns_config(environment(
+            CISCO_DEF_DOMAIN=".corp.example.test.",
+            CISCO_SPLIT_DNS=".internal.example.test, .corp.example.test",
+        ))
+        self.assertEqual(config["DomainName"], "corp.example.test")
+        self.assertEqual(config["SearchDomains"], ["corp.example.test"])
+        self.assertEqual(config["SupplementalMatchDomains"], ["internal.example.test", "corp.example.test"])
+        with self.assertRaises(dns.NetworkDNSError):
+            dns.build_dns_config(environment(CISCO_DEF_DOMAIN="..."))
+
     def test_catchall_and_search_domains_share_the_match_array_limit(self):
         domains = [f"domain{index}.example.test" for index in range(32)]
         with self.assertRaises(dns.NetworkDNSError):

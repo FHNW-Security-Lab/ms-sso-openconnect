@@ -138,6 +138,8 @@ build_deb() {
     mkdir -p "$BUILD_DIR/packaging/linux"
     cp -r "$PACKAGING_DIR/desktop" "$BUILD_DIR/packaging/linux/"
     cp -r "$PACKAGING_DIR/polkit" "$BUILD_DIR/packaging/linux/"
+    cp -r "$PACKAGING_DIR/systemd" "$BUILD_DIR/packaging/linux/"
+    cp -r "$FRONTEND_DIR/daemon" "$BUILD_DIR/packaging/linux/"
     cp "$CODEBASE_UI_DIR/pyproject.toml" "$BUILD_DIR/"
     cp "$CODEBASE_UI_DIR/README.md" "$BUILD_DIR/"
     cp "$PACKAGING_DIR/ms-sso-openconnect-ui" "$BUILD_DIR/packaging/linux/"

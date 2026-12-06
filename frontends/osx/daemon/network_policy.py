@@ -16,6 +16,7 @@ import secrets
 import signal
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -28,7 +29,10 @@ BASE_SCRIPTS = ("/opt/homebrew/etc/vpnc/vpnc-script",
                 "/usr/local/etc/vpnc/vpnc-script", "/etc/vpnc/vpnc-script")
 ROUTE = "/sbin/route"
 GUARD_PREFIXES = ("::/1", "8000::/1")
+IPV4_TUNNEL_PREFIXES = ("0.0.0.0/1", "128.0.0.0/1")
+IPV6_TUNNEL_PREFIXES = ("::/1", "8000::/1")
 GUARD_FLAGS = {"REJECT", "STATIC", "PROTO1", "PROTO2"}
+OWNED_ROUTE_FLAGS = {"STATIC", "PROTO1", "PROTO2"}
 FAILURE_MESSAGE = "VPN network protection could not be configured"
 
 
@@ -126,13 +130,15 @@ def _save(state):
 
 
 def _process_info(pid):
-    result = _run(["/bin/ps", "-p", str(pid), "-o", "uid=", "-o", "ppid=",
+    result = _run(["/bin/ps", "-ww", "-p", str(pid), "-o", "uid=", "-o", "ppid=",
                    "-o", "lstart=", "-o", "comm="])
     if result.returncode:
         return None
     fields = result.stdout.strip().split(None, 7)
     if len(fields) != 8 or not fields[0].isdigit() or not fields[1].isdigit():
         raise NetworkPolicyError("Cannot verify VPN process ownership")
+    if fields[7] == "<defunct>":
+        return None
     return {"uid": int(fields[0]), "ppid": int(fields[1]),
             "identity": " ".join(fields[2:]), "command": fields[7]}
 
@@ -160,6 +166,7 @@ def new_session():
         _save({"schema": 1, "token": token, "owner_pid": os.getpid(),
                "owner_identity": owner["identity"], "status": "pending",
                "vpn_pid": None, "vpn_identity": None, "routes": [],
+               "tunnel_routes": [], "outer_gateway_route": None,
                "dns": None, "env": {}})
     return token
 
@@ -228,7 +235,8 @@ def _validated_env(source):
             network = ipaddress.IPv4Network(env.get("INTERNAL_IP4_ADDRESS", "") + "/" + str(length), strict=False)
             if env.get("INTERNAL_IP4_NETMASK", str(network.netmask)) != str(network.netmask):
                 raise ValueError
-            if source.get("INTERNAL_IP4_NETADDR", str(network.network_address)) != str(network.network_address):
+            supplied_netaddr = source.get("INTERNAL_IP4_NETADDR")
+            if supplied_netaddr and supplied_netaddr != str(network.network_address):
                 raise ValueError
             env["INTERNAL_IP4_NETADDR"] = str(network.network_address)
         elif source.get("INTERNAL_IP4_NETADDR"):
@@ -242,7 +250,7 @@ def _validated_env(source):
                 name = family + "_SPLIT_" + kind
                 if source.get(name, "") == "":
                     continue
-                count = _integer(source[name], 0, 256)
+                count = _integer(source[name], 0, 1024)
                 env[name] = str(count)
                 for index in range(count):
                     prefix = name + "_" + str(index)
@@ -332,12 +340,28 @@ def _guard_matches(route, prefix):
                 and not {"IFSCOPE", "HOST"} & route["flags"])
 
 
-def _exact_guard_route(prefix):
+def _parse_bsd_network(destination, version):
+    if version == 4:
+        if destination == "default":
+            return "0.0.0.0/0"
+        if "/" in destination:
+            addr, masklen = destination.split("/", 1)
+            octets = addr.split(".")
+            if 1 <= len(octets) <= 4 and all(part.isdigit() for part in octets):
+                addr = ".".join(octets + ["0"] * (4 - len(octets)))
+            return str(ipaddress.IPv4Network(addr + "/" + masklen, strict=False))
+        return str(ipaddress.IPv4Network(destination, strict=False))
+    if destination == "default":
+        return "::/0"
+    return str(ipaddress.IPv6Network(destination, strict=False))
+
+
+def _exact_route(prefix, version=6):
     # `route get` is a longest-prefix lookup: a legitimate /128 could hide our
     # /1 and make cleanup lose ownership. Inspect the exact unscoped table row.
-    result = _run(["/usr/sbin/netstat", "-rn", "-f", "inet6"])
+    result = _run(["/usr/sbin/netstat", "-rn", "-f", "inet6" if version == 6 else "inet"])
     if result.returncode or not re.search(r"Destination\s+Gateway\s+Flags\s+Netif", result.stdout):
-        raise NetworkPolicyError("Cannot inspect IPv6 route ownership")
+        raise NetworkPolicyError("Cannot inspect route ownership")
     matches = []
     names = {"U": "UP", "G": "GATEWAY", "R": "REJECT", "S": "STATIC",
              "1": "PROTO1", "2": "PROTO2", "H": "HOST", "I": "IFSCOPE", "B": "BLACKHOLE"}
@@ -349,15 +373,158 @@ def _exact_guard_route(prefix):
         if "I" in flags or "%" in destination:
             continue
         try:
-            network = str(ipaddress.IPv6Network(destination, strict=False))
+            network = _parse_bsd_network(destination, version)
         except ValueError:
             continue
         if network == prefix:
             matches.append({"prefix": prefix, "gateway": gateway, "interface": interface,
                             "flags": {names[flag] for flag in flags if flag in names}})
     if len(matches) > 1:
-        raise NetworkPolicyError("Ambiguous IPv6 route ownership")
+        raise NetworkPolicyError("Ambiguous route ownership")
     return matches[0] if matches else None
+
+
+def _exact_guard_route(prefix):
+    return _exact_route(prefix, version=6)
+
+
+def _physical_default_gateway(version, tundev):
+    """Find the single unscoped physical default gateway, avoiding vpnc-script's %if%if bug."""
+    result = _run(["/usr/sbin/netstat", "-rn", "-f", "inet6" if version == 6 else "inet"])
+    if result.returncode or not re.search(r"Destination\s+Gateway\s+Flags\s+Netif", result.stdout):
+        return None
+    for line in result.stdout.splitlines():
+        fields = line.split()
+        if len(fields) < 4:
+            continue
+        destination, gateway, flags, interface = fields[:4]
+        if destination not in {"default", "::/0", "0.0.0.0/0", "0/0"}:
+            continue
+        if any(flag in flags for flag in ("I", "R", "B")):
+            continue
+        if interface == tundev or interface.startswith(("lo", "utun")):
+            continue
+        if gateway.startswith("link#"):
+            continue
+        gw_addr_part = gateway.split("%", 1)[0]
+        try:
+            parsed = ipaddress.ip_address(gw_addr_part)
+        except ValueError:
+            continue
+        if parsed.version != version:
+            continue
+        if version == 6 and parsed.is_link_local and "%" not in gateway:
+            gateway = f"{parsed}%{interface}"
+        return gateway, interface
+    return None
+
+
+def _tunnel_route_matches(route, prefix, interface):
+    return bool(route and route["prefix"] == prefix and route["interface"] == interface
+                and OWNED_ROUTE_FLAGS <= route["flags"]
+                and not {"IFSCOPE", "HOST", "REJECT", "BLACKHOLE"} & route["flags"])
+
+
+def _outer_gateway_ok(env, version=6):
+    address = ipaddress.ip_address(env["VPNGATEWAY"])
+    if address.version != version:
+        return True
+    expected_prefix = str(address) + ("/128" if version == 6 else "/32")
+    route = _route_lookup(str(address), version)
+    return bool(route and route["prefix"] == expected_prefix
+                and route["interface"] not in {env["TUNDEV"], "lo0"}
+                and not {"REJECT", "BLACKHOLE", "WASCLONED"} & route["flags"])
+
+
+def _ensure_outer_gateway(state, env, version=6):
+    address = ipaddress.ip_address(env["VPNGATEWAY"])
+    if address.version != version or _outer_gateway_ok(env, version):
+        return
+    physical = _physical_default_gateway(version, env["TUNDEV"])
+    if not physical:
+        return
+    gateway, _iface = physical
+    prefix = str(address) + ("/128" if version == 6 else "/32")
+    record = {"address": str(address), "prefix": prefix, "gateway": gateway, "version": version}
+    existing = _exact_route(prefix, version)
+    if existing and existing["prefix"] == prefix:
+        if state.get("outer_gateway_route") == record and OWNED_ROUTE_FLAGS <= existing["flags"]:
+            return
+        return
+    state["outer_gateway_route"] = record
+    _save(state)
+    flag = "-inet6" if version == 6 else "-inet"
+    result = _run([ROUTE, "-n", "add", flag, "-host", str(address), gateway, "-proto1", "-proto2"])
+    if result.returncode:
+        state["outer_gateway_route"] = None
+        _save(state)
+
+
+def _remove_outer_gateway_route(state):
+    record = state.get("outer_gateway_route")
+    if not record:
+        return
+    version = record["version"]
+    existing = _exact_route(record["prefix"], version)
+    if existing and existing["prefix"] == record["prefix"]:
+        if not (OWNED_ROUTE_FLAGS <= existing["flags"] and existing.get("gateway") == record["gateway"]):
+            raise NetworkPolicyError("VPN gateway route ownership changed; preserving the route")
+        flag = "-inet6" if version == 6 else "-inet"
+        result = _run([ROUTE, "-n", "delete", flag, "-host", record["address"], record["gateway"]])
+        if result.returncode:
+            raise NetworkPolicyError("VPN gateway exception route could not be removed")
+    state["outer_gateway_route"] = None
+    _save(state)
+
+
+def _ensure_tunnel_fallback_routes(state, env, version):
+    try:
+        _verify_tunnel_routes(env, version)
+        return
+    except NetworkPolicyError:
+        pass
+    _ensure_outer_gateway(state, env, version)
+    prefixes = IPV6_TUNNEL_PREFIXES if version == 6 else IPV4_TUNNEL_PREFIXES
+    flag = "-inet6" if version == 6 else "-inet"
+    tundev = env["TUNDEV"]
+    tunnel_routes = state.setdefault("tunnel_routes", [])
+    for prefix in prefixes:
+        record = {"prefix": prefix, "interface": tundev, "version": version}
+        existing = _exact_route(prefix, version)
+        if existing and existing["prefix"] == prefix:
+            if record in tunnel_routes and _tunnel_route_matches(existing, prefix, tundev):
+                continue
+            raise NetworkPolicyError("An existing route conflicts with VPN tunnel routing")
+        if record not in tunnel_routes:
+            tunnel_routes.append(record)
+            _save(state)
+        result = _run([ROUTE, "-n", "add", flag, "-net", prefix, "-interface", tundev, "-proto1", "-proto2"])
+        if result.returncode or not _tunnel_route_matches(_exact_route(prefix, version), prefix, tundev):
+            raise NetworkPolicyError("VPN tunnel routes could not be installed")
+    _verify_tunnel_routes(env, version)
+
+
+def _remove_tunnel_routes(state, version=None):
+    tunnel_routes = state.get("tunnel_routes") or []
+    for record in list(tunnel_routes):
+        if version is not None and record.get("version") != version:
+            continue
+        rec_version = record["version"]
+        prefix = record["prefix"]
+        interface = record["interface"]
+        allowed = IPV6_TUNNEL_PREFIXES if rec_version == 6 else IPV4_TUNNEL_PREFIXES
+        if prefix not in allowed:
+            raise NetworkPolicyError("VPN tunnel route journal is invalid")
+        existing = _exact_route(prefix, rec_version)
+        if existing and existing["prefix"] == prefix:
+            if not _tunnel_route_matches(existing, prefix, interface):
+                raise NetworkPolicyError("VPN tunnel route ownership changed; preserving the route")
+            flag = "-inet6" if rec_version == 6 else "-inet"
+            result = _run([ROUTE, "-n", "delete", flag, "-net", prefix, "-interface", interface])
+            if result.returncode or _tunnel_route_matches(_exact_route(prefix, rec_version), prefix, interface):
+                raise NetworkPolicyError("VPN tunnel routes could not be removed")
+        tunnel_routes.remove(record)
+        _save(state)
 
 
 def _ensure_guard(state, prefix):
@@ -422,10 +589,7 @@ def _verify_outer_gateway(env):
     address = ipaddress.ip_address(env["VPNGATEWAY"])
     if address.version != 6:
         return
-    route = _route_lookup(str(address))
-    if (not route or route["prefix"] != str(address) + "/128"
-            or route["interface"] in {env["TUNDEV"], "lo0"}
-            or {"REJECT", "BLACKHOLE"} & route["flags"]):
+    if not _outer_gateway_ok(env, version=6):
         raise NetworkPolicyError("VPN IPv6 gateway exception could not be verified")
 
 
@@ -440,17 +604,24 @@ def _verify_dns_routes(env, config):
 def _apply_policy(state):
     env = state["env"]
     full4, full6 = _full_tunnel(env, 4), _full_tunnel(env, 6)
-    if full4:
-        _verify_tunnel_routes(env, 4)
-    if full6:
-        _verify_tunnel_routes(env, 6)
     protect = full4 and not full6
     if protect:
+        _remove_tunnel_routes(state, version=6)
+    else:
+        _remove_guards(state)
+    if full4:
+        _ensure_tunnel_fallback_routes(state, env, 4)
+    else:
+        _remove_tunnel_routes(state, version=4)
+    if full6:
+        _ensure_tunnel_fallback_routes(state, env, 6)
+    else:
+        _remove_tunnel_routes(state, version=6)
+    if protect:
+        _ensure_outer_gateway(state, env, version=6)
         _verify_outer_gateway(env)
         for prefix in GUARD_PREFIXES:
             _ensure_guard(state, prefix)
-    else:
-        _remove_guards(state)
     config = network_dns.build_dns_config(env)
     _verify_dns_routes(env, config)
     if state["dns"] and state["dns"]["config"] != config:
@@ -473,6 +644,8 @@ def _cleanup_owned(state):
         state["dns"] = None
         _save(state)
     _remove_guards(state)
+    _remove_tunnel_routes(state)
+    _remove_outer_gateway_route(state)
 
 
 @_public
@@ -584,8 +757,12 @@ def run_network_script():
             _base_script(env)
             _apply_policy(state)
             return 0
-    except Exception:
+    except Exception as exc:
         # Never forward server-controlled text, subprocess output, or addresses.
+        if isinstance(exc, (NetworkPolicyError, network_dns.NetworkDNSError)):
+            print(f"[NetworkPolicy] {exc}", file=sys.stderr, flush=True)
+        else:
+            print(f"[NetworkPolicy] Unexpected error: {type(exc).__name__}", file=sys.stderr, flush=True)
         if token:
             try:
                 with _locked(token):

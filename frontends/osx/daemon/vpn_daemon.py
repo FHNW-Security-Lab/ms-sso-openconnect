@@ -23,7 +23,7 @@ from urllib.parse import urlsplit
 
 import network_policy
 
-DAEMON_VERSION = "1.2.0"
+DAEMON_VERSION = "1.3.0"
 SOCKET_PATH = "/var/run/ms-sso-openconnect/daemon.sock"
 PID_FILE = "/var/run/ms-sso-openconnect/daemon.pid"
 MAX_MESSAGE_BYTES = 1024 * 1024
@@ -252,9 +252,9 @@ class VPNDaemon:
                 return {"success": False, "retryable": False, "error_code": "hip_support_missing",
                         "message": "OpenConnect HIP report support is unavailable; reinstall OpenConnect"}
             cmd.append("--csd-wrapper=" + HIP_WRAPPER_PATH)
+            if username:
+                cmd.append("--user=" + username)
             env["MS_SSO_GP_OS_VERSION"] = params.get("gp_os_version") or "auto"
-        if username:
-            cmd.append("--user=" + username)
         if params.get("no_dtls"):
             cmd.append("--no-dtls")
         cmd.extend(flags)
@@ -283,17 +283,31 @@ class VPNDaemon:
                 return {"success": False, "retryable": False, "error_code": "openconnect_start_failed",
                         "message": "OpenConnect could not be started"}
             self._openconnect_proc = process
+            ready = threading.Event()
+            output_hints = set()
+            output_thread = threading.Thread(
+                target=self._consume_output,
+                args=(process.stdout, ready, output_hints),
+                daemon=True,
+                name="openconnect-output",
+            )
+            output_thread.start()
             try:
                 await asyncio.to_thread(network_policy.bind_session, self._network_session, process.pid)
             except network_policy.NetworkPolicyError:
+                code = process.poll()
                 await self._stop_owned_process()
+                if code is not None:
+                    output_thread.join(timeout=0.5)
+                    hint_text = ",".join(sorted(output_hints)) or "none"
+                    print(f"[Daemon] OpenConnect exited during bind (protocol={protocol}, status={code}, hints={hint_text})", flush=True)
+                    return {"success": False, "retryable": True, "error_code": "openconnect_exit",
+                            "message": "OpenConnect exited before the VPN tunnel was ready", "exit_status": code}
+                print(f"[Daemon] Failed to bind network session (protocol={protocol})", flush=True)
                 return self._network_error("network_setup_failed")
             self._connect_cancel = cancelled = threading.Event()
             self._connecting = True
             self._current_connection = None
-            ready = threading.Event()
-            threading.Thread(target=self._consume_output, args=(process.stdout, ready),
-                             daemon=True, name="openconnect-output").start()
             self._process_watcher = asyncio.create_task(self._watch_process(process))
 
         # Do not hold the lifecycle lock while waiting: Disconnect must be able
@@ -311,6 +325,9 @@ class VPNDaemon:
                         self._openconnect_proc = None
                         self._connecting = False
                         await self._cleanup_network()
+                output_thread.join(timeout=0.5)
+                hint_text = ",".join(sorted(output_hints)) or "none"
+                print(f"[Daemon] OpenConnect exited before ready (protocol={protocol}, status={code}, hints={hint_text})", flush=True)
                 return {"success": False, "retryable": True, "error_code": "openconnect_exit",
                         "message": "OpenConnect exited before the VPN tunnel was ready", "exit_status": code}
             token = self._network_session
@@ -327,6 +344,7 @@ class VPNDaemon:
                 if self._openconnect_proc is process and not cancelled.is_set():
                     if failed:
                         await self._stop_owned_process()
+                        print(f"[Daemon] Network policy setup failed (protocol={protocol})", flush=True)
                         return self._network_error("network_setup_failed")
                     # OpenConnect prints Configured before its script and
                     # ignores script failures. Wait for the verified ACK too.
@@ -339,7 +357,10 @@ class VPNDaemon:
             if self._openconnect_proc is process:
                 await self._stop_owned_process()
         if ready.is_set():
+            print(f"[Daemon] Network policy verification timed out (protocol={protocol})", flush=True)
             return self._network_error("network_setup_failed")
+        hint_text = ",".join(sorted(output_hints)) or "none"
+        print(f"[Daemon] OpenConnect timed out before ready (protocol={protocol}, hints={hint_text})", flush=True)
         return {"success": False, "retryable": True, "error_code": "openconnect_timeout",
                 "message": "VPN tunnel did not become ready in time"}
 
@@ -385,13 +406,29 @@ class VPNDaemon:
                 self._current_connection = None
                 await self._cleanup_network()
 
-    @staticmethod
-    def _consume_output(stream, ready):
+    _OUTPUT_HINTS = (
+        (b"Cookie was rejected by server", "cookie_rejected"),
+        (b"HTTP/1.1 401", "http_401"),
+        (b"Server certificate verify failed", "cert_verify_failed"),
+        (b"Failed to get address", "dns_failed"),
+        (b"nodename nor servname", "dns_failed"),
+        (b"SSL connection failure", "tls_failed"),
+        (b"Failed to connect", "connect_failed"),
+        (b"Failed to open tun device", "tun_open_failed"),
+        (b"Creating SSL connection failed", "ssl_failed"),
+    )
+
+    @classmethod
+    def _consume_output(cls, stream, ready, hints=None):
         """Drain bounded output chunks without retaining or logging secrets."""
         try:
             while raw := stream.readline(4096):
                 if re.match(rb"^(?:Connected|Configured) as [0-9a-fA-F:.]+", raw):
                     ready.set()
+                if hints is not None:
+                    for marker, label in cls._OUTPUT_HINTS:
+                        if marker in raw:
+                            hints.add(label)
         except (OSError, ValueError):
             pass
         finally:
