@@ -93,6 +93,7 @@ a = Analysis(
         "core.config",
         "core.connect",
         "core.cookies",
+        "core.daemon_client",
         "core.platform_info",
         "core.totp",
     ],
@@ -195,6 +196,7 @@ source "$VENV_DIR/bin/activate"
 pyinstaller --clean --noconfirm --onedir \
     --name ms-sso-openconnect-daemon \
     --paths "$DAEMON_SRC_DIR" \
+    --paths "$CORE_DIR" \
     --distpath "$BUILD_DIR/daemon-dist" \
     --workpath "$BUILD_DIR/daemon-work" \
     --specpath "$BUILD_DIR" \

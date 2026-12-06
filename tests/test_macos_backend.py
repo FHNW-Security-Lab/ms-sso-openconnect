@@ -234,7 +234,8 @@ class MacOSBackendTests(unittest.TestCase):
 
     def test_linux_backend_keeps_owned_privileged_connection_path(self):
         backend = linux.VPNBackend()
-        with patch.object(linux, "core_connect_vpn", return_value=True) as connect:
+        with patch.dict(os.environ, {"MS_SSO_DISABLE_DAEMON": "1"}), \
+                patch.object(linux, "core_connect_vpn", return_value=True) as connect:
             self.assertTrue(backend.connect_vpn("vpn.example.test", "gp", {"prelogin-cookie": "fixture"}))
         self.assertTrue(connect.call_args.kwargs["use_pkexec"])
 

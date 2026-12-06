@@ -5,6 +5,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+Environment=PYTHONPATH=/opt/ms-sso-openconnect-ui/core
 ExecStart=/usr/libexec/ms-sso-openconnect-daemon
 Restart=on-failure
 RestartSec=3

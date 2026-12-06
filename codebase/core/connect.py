@@ -13,7 +13,6 @@ from pathlib import Path
 import re
 import shutil
 import signal
-import socket
 import sys
 import subprocess
 import tempfile
@@ -23,71 +22,43 @@ import uuid
 from typing import Callable, Optional
 
 from .cookies import clear_cookies, store_cookies
+from .daemon_client import (
+    LINUX_DAEMON_SOCKET,
+    MAX_DAEMON_MESSAGE,
+    PERMANENT_DAEMON_ERRORS,
+    connect_via_daemon,
+    daemon_active_connection_name,
+    daemon_available,
+    daemon_disabled as _linux_daemon_disabled,
+    daemon_disconnect,
+    daemon_is_connected,
+    daemon_request,
+    default_socket_path,
+)
 from .platform_info import get_gp_hip_report_wrapper, get_gp_os_version, get_openconnect_binary
-
-LINUX_DAEMON_SOCKET = "/run/ms-sso-openconnect/daemon.sock"
-MAX_DAEMON_MESSAGE = 1024 * 1024
-PERMANENT_DAEMON_ERRORS = frozenset({
-    "helper_stopping",
-    "openconnect_missing",
-    "invalid_params",
-    "permission_denied",
-})
 
 
 def _linux_daemon_socket() -> str:
-    return os.environ.get("MS_SSO_LINUX_DAEMON_SOCKET", LINUX_DAEMON_SOCKET)
-
-
-def _linux_daemon_disabled() -> bool:
-    return os.environ.get("MS_SSO_DISABLE_DAEMON", "").strip().lower() in {
-        "1", "true", "yes", "on",
-    }
+    return default_socket_path("linux")
 
 
 def _linux_daemon_request(method: str, params: Optional[dict] = None) -> dict:
-    request = {"jsonrpc": "2.0", "method": method, "params": params or {}, "id": 1}
-    payload = json.dumps(request).encode() + b"\n"
-    if len(payload) > MAX_DAEMON_MESSAGE:
-        raise ValueError("Helper request exceeds the message size limit")
-    timeout = 75 if method == "connect" else 20 if method == "disconnect" else 5
-    deadline = time.monotonic() + timeout
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-        sock.settimeout(timeout)
-        sock.connect(_linux_daemon_socket())
-        sock.settimeout(max(0.001, deadline - time.monotonic()))
-        sock.sendall(payload)
-        response = bytearray()
-        while b"\n" not in response:
-            if len(response) >= MAX_DAEMON_MESSAGE:
-                raise ValueError("Helper response exceeds the message size limit")
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("Timed out waiting for the Linux VPN helper")
-            sock.settimeout(remaining)
-            chunk = sock.recv(min(65536, MAX_DAEMON_MESSAGE - len(response)))
-            if not chunk:
-                raise ValueError("Linux VPN helper closed an incomplete response")
-            response.extend(chunk)
-    result = json.loads(response.split(b"\n", 1)[0])
-    if (not isinstance(result, dict) or result.get("jsonrpc") != "2.0"
-            or result.get("id") != request["id"]):
-        raise ValueError("Invalid Linux VPN helper response")
-    return result
+    return daemon_request(
+        method,
+        params,
+        socket_path=_linux_daemon_socket(),
+        connect_timeout=75,
+    )
 
 
 def _linux_daemon_available() -> bool:
-    if (not sys.platform.startswith("linux") or _linux_daemon_disabled()
-            or os.geteuid() == 0):
+    if not sys.platform.startswith("linux") or os.geteuid() == 0:
         return False
-    sock_path = _linux_daemon_socket()
-    if not os.path.exists(sock_path):
-        return False
-    try:
-        result = _linux_daemon_request("ping").get("result")
-        return isinstance(result, dict) and result.get("pong") is True
-    except (OSError, ValueError, TypeError):
-        return False
+    return daemon_available(
+        request_fn=_linux_daemon_request,
+        socket_path=_linux_daemon_socket(),
+        require_socket_exists=True,
+    )
 
 
 def _resolve_linux_openconnect_binary(protocol: str) -> str:
@@ -157,13 +128,8 @@ def is_connected() -> bool:
     if sys.platform == "darwin":
         from ._connect_macos import is_connected as mac_is_connected
         return mac_is_connected()
-    if _linux_daemon_available():
-        try:
-            result = _linux_daemon_request("status").get("result")
-            if isinstance(result, dict) and result.get("connected") is True:
-                return True
-        except (OSError, ValueError, TypeError):
-            pass
+    if _linux_daemon_available() and daemon_is_connected(request_fn=_linux_daemon_request):
+        return True
     state = _read_state()
     return bool(state and _owned_pids(state) and _tunnel_ready(state["interface"]))
 
@@ -173,12 +139,9 @@ def active_connection_name() -> Optional[str]:
         from ._connect_macos import active_connection_name as mac_active_connection_name
         return mac_active_connection_name()
     if _linux_daemon_available():
-        try:
-            result = _linux_daemon_request("status").get("result")
-            if isinstance(result, dict) and result.get("connected") is True:
-                return result.get("connection_name")
-        except (OSError, ValueError, TypeError):
-            pass
+        name = daemon_active_connection_name(request_fn=_linux_daemon_request)
+        if name:
+            return name
     return _read_state().get("connection_name") if is_connected() else None
 
 
@@ -211,21 +174,14 @@ def disconnect(force: bool = False, use_pkexec: bool = False, *, _mark_intent: b
         return mac_disconnect(force)
     if _linux_daemon_available():
         try:
-            active_name = None
-            try:
-                status = _linux_daemon_request("status").get("result")
-                if isinstance(status, dict):
-                    active_name = status.get("connection_name")
-            except (OSError, ValueError, TypeError):
-                pass
-            result = _linux_daemon_request("disconnect", {"force": force}).get("result")
-            if isinstance(result, dict) and result.get("success") is True:
-                if force:
-                    clear_cookies()
-                elif active_name:
-                    clear_cookies(active_name)
+            ok, err_code, _msg = daemon_disconnect(
+                force=force,
+                request_fn=_linux_daemon_request,
+                clear_cookies_fn=clear_cookies,
+            )
+            if ok:
                 return True
-            if isinstance(result, dict) and result.get("error_code") == "permission_denied":
+            if err_code == "permission_denied":
                 return False
         except (OSError, ValueError, TypeError):
             pass
@@ -309,65 +265,26 @@ def _connect_via_linux_daemon(
     gp_os_version: Optional[str] = None,
     disconnect_force_callback: Optional[Callable[[], bool]] = None,
 ) -> bool:
-    response = _linux_daemon_request("connect", {
-        "address": vpn_server,
-        "protocol": protocol,
-        "cookies": cookies,
-        "no_dtls": no_dtls,
-        "username": username,
-        "connection_name": connection_name,
-        "cached_usergroup": cached_usergroup,
-        "gp_auth_interface": gp_auth_interface,
-        "gp_os_version": gp_os_version,
-    })
-    error = response.get("error")
-    if isinstance(error, dict):
-        if error.get("code") == -32602:
-            raise RuntimeError(error.get("message") or "Invalid VPN connection parameters")
-        return False
-    result = response.get("result")
-    if not isinstance(result, dict):
-        return False
-    if not result.get("success"):
-        code = result.get("error_code", "")
-        message = result.get("message") or "VPN connection failed"
-        if progress_callback:
-            progress_callback(message)
-        if code in PERMANENT_DAEMON_ERRORS:
-            raise RuntimeError(message)
-        return False
-    if protocol == "gp" and gp_auth_interface == "portal" and connection_name:
-        portal_cookie = result.get("portal_userauthcookie")
-        if isinstance(portal_cookie, str) and portal_cookie and portal_cookie.lower() != "empty":
-            store_cookies(
-                connection_name,
-                {"portal-userauthcookie": portal_cookie,
-                 "saml-username": result.get("saml_username") or cookies.get("saml-username") or username or ""},
-                usergroup="portal:portal-userauthcookie",
-            )
-    if cancel_callback and cancel_callback():
-        disconnect(force=bool(disconnect_force_callback and disconnect_force_callback()))
-        return True
-    if progress_callback:
-        progress_callback("VPN tunnel established")
-    if connected_callback:
-        connected_callback()
-    try:
-        while True:
-            if cancel_callback and cancel_callback():
-                force = bool(disconnect_force_callback and disconnect_force_callback())
-                disconnect(force=force)
-                return True
-            try:
-                status = _linux_daemon_request("status").get("result")
-                if not isinstance(status, dict) or not status.get("connected"):
-                    return False
-            except (OSError, ValueError, TypeError):
-                return False
-            time.sleep(0.5)
-    except KeyboardInterrupt:
-        disconnect(force=False)
-        return True
+    return connect_via_daemon(
+        vpn_server,
+        protocol,
+        cookies,
+        request_fn=_linux_daemon_request,
+        disconnect_fn=disconnect,
+        store_cookies_fn=store_cookies,
+        sleep_fn=lambda seconds: time.sleep(seconds),
+        no_dtls=no_dtls,
+        username=username,
+        connection_name=connection_name,
+        cached_usergroup=cached_usergroup,
+        cancel_callback=cancel_callback,
+        connected_callback=connected_callback,
+        progress_callback=progress_callback,
+        gp_auth_interface=gp_auth_interface,
+        gp_os_version=gp_os_version,
+        disconnect_force_callback=disconnect_force_callback,
+        poll_interval=0.5,
+    )
 
 
 def connect_vpn(

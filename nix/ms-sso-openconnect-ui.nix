@@ -64,11 +64,17 @@ python3Packages.buildPythonApplication rec {
       $out/share/polkit-1/actions/org.openconnect.policy
     install -Dm755 ${../frontends/linux/daemon/vpn_daemon.py} \
       $out/libexec/ms-sso-openconnect-daemon
+    ln -s ${ms-sso-openconnect-core}/${python3Packages.python.sitePackages}/core/daemon_server.py \
+      $out/libexec/daemon_server.py
+    install -Dm755 ${ms-sso-openconnect-core}/${python3Packages.python.sitePackages}/core/gp_hipreport.py \
+      $out/libexec/ms-sso-openconnect-gp-hipreport
     install -Dm644 ${../frontends/linux/packaging/systemd/ms-sso-openconnect-daemon.service} \
       $out/lib/systemd/system/ms-sso-openconnect-daemon.service
 
     substituteInPlace $out/lib/systemd/system/ms-sso-openconnect-daemon.service \
-      --replace /usr/libexec/ms-sso-openconnect-daemon $out/libexec/ms-sso-openconnect-daemon
+      --replace /usr/libexec/ms-sso-openconnect-daemon $out/libexec/ms-sso-openconnect-daemon \
+      --replace /opt/ms-sso-openconnect-ui/core ${ms-sso-openconnect-core}/${python3Packages.python.sitePackages}/core \
+      --replace "Type=simple" $'Type=simple\nEnvironment="PATH=${lib.makeBinPath [ openconnect iproute2 ]}:/run/current-system/sw/bin"'
     substituteInPlace $out/share/polkit-1/actions/org.openconnect.policy \
       --replace /usr/sbin/openconnect ${lib.getExe' openconnect "openconnect"}
   '';

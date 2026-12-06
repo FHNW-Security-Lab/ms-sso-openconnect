@@ -207,6 +207,154 @@ class LinuxDaemonAndConnectTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(captured["cmd"][:2], ["pkexec", "/usr/sbin/openconnect"])
         self.assertNotIn("/usr/bin/env", captured["cmd"])
 
+    async def test_shared_daemon_engine_and_version_parity_across_macos_and_linux(self):
+        macos_spec = importlib.util.spec_from_file_location(
+            "macos_daemon_parity_check", ROOT / "frontends/osx/daemon/vpn_daemon.py",
+        )
+        macos_daemon = importlib.util.module_from_spec(macos_spec)
+        sys.path.insert(0, str(ROOT / "frontends/osx/daemon"))
+        try:
+            macos_spec.loader.exec_module(macos_daemon)
+        finally:
+            sys.path.pop(0)
+
+        self.assertEqual(macos_daemon.DAEMON_VERSION, linux_daemon.DAEMON_VERSION)
+        self.assertEqual(linux_daemon.DAEMON_VERSION, "1.3.0")
+        self.assertIs(macos_daemon.BaseVPNDaemon, linux_daemon.BaseVPNDaemon)
+        self.assertTrue(issubclass(macos_daemon.VPNDaemon, macos_daemon.BaseVPNDaemon))
+        self.assertTrue(issubclass(linux_daemon.LinuxVPNDaemon, linux_daemon.BaseVPNDaemon))
+
+        # Verify both daemons run with bare stdlib Python (-S: no site-packages/venv).
+        for script in (
+            ROOT / "frontends/linux/daemon/vpn_daemon.py",
+            ROOT / "frontends/osx/daemon/vpn_daemon.py",
+        ):
+            res = subprocess.run(
+                [sys.executable, "-S", str(script), "--version"],
+                capture_output=True, text=True, check=True, timeout=10,
+            )
+            self.assertEqual(res.stdout.strip(), "1.3.0")
+
+    async def test_linux_daemon_socket_and_ui_backend_share_macos_nonblocking_flow(self):
+        from vpn_ui.worker import VPNConnectWorker
+
+        backend_spec = importlib.util.spec_from_file_location(
+            "vpn_ui.platform._test_linux_unified_backend",
+            ROOT / "codebase/ui/src/vpn_ui/platform/backend.py",
+        )
+        linux_backend_mod = importlib.util.module_from_spec(backend_spec)
+        with patch.object(sys, "platform", "linux"):
+            backend_spec.loader.exec_module(linux_backend_mod)
+
+        with tempfile.TemporaryDirectory(prefix="msso-linux-", dir="/tmp") as td:
+            sock_path = str(Path(td) / "daemon.sock")
+            daemon = linux_daemon.LinuxVPNDaemon()
+            await daemon._start_server(sock_path)
+            try:
+                self.assertTrue(await asyncio.to_thread(linux_daemon.check_helper, sock_path))
+
+                proc = FakeProcess(b"Connected\nportal-userauthcookie=fresh-portal-token\n")
+                backend = linux_backend_mod.VPNBackend()
+                backend.get_config = Mock(
+                    return_value=("WorkGP", "vpn.example.test", "gp", "alice@example.test", "pw", ""),
+                )
+                backend.get_connection = Mock(return_value={"gp_auth_interface": "portal", "auto_reconnect": False})
+                backend.get_stored_cookies = Mock(return_value=None)
+                backend.do_saml_auth = Mock(
+                    return_value={"prelogin-cookie": "one-time-prelogin", "saml-username": "alice"},
+                )
+                backend.store_cookies = Mock(return_value=True)
+                backend.clear_stored_cookies = Mock(return_value=True)
+                backend.get_active_connection = Mock(return_value="WorkGP")
+
+                from PyQt6.QtCore import Qt
+
+                worker = VPNConnectWorker(backend, "WorkGP")
+                connected_names = []
+                errors = []
+                finished = []
+                worker.connected.connect(
+                    lambda n: (connected_names.append(n), worker.cancel()),
+                    Qt.ConnectionType.DirectConnection,
+                )
+                worker.error.connect(errors.append, Qt.ConnectionType.DirectConnection)
+                worker.finished.connect(
+                    lambda *args: finished.append(args),
+                    Qt.ConnectionType.DirectConnection,
+                )
+
+                with patch.dict(os.environ, {
+                    "MS_SSO_LINUX_DAEMON_SOCKET": sock_path,
+                    "MS_SSO_RECONNECT_DELAY_SECONDS": "0",
+                    "MS_SSO_RECONNECT_MAX_ATTEMPTS": "1",
+                }), \
+                        patch.object(sys, "platform", "linux"), \
+                        patch.object(linux_daemon, "find_openconnect", return_value="/usr/sbin/openconnect"), \
+                        patch.object(linux_daemon, "find_hip_wrapper", return_value=None), \
+                        patch.object(linux_daemon, "_tunnel_ready", return_value=True), \
+                        patch.object(linux_daemon.subprocess, "Popen", return_value=proc) as popen, \
+                        patch.object(linux_backend_mod, "core_connect_vpn") as pkexec_fallback:
+                    self.assertTrue(await asyncio.to_thread(backend.uses_helper_daemon))
+                    await asyncio.to_thread(worker.run)
+                    disconnected = await asyncio.to_thread(backend.disconnect, False)
+
+                self.assertTrue(disconnected)
+                self.assertEqual(connected_names, ["WorkGP"])
+                self.assertEqual(errors, [])
+                self.assertEqual(finished, [(False, "Disconnected")])
+                pkexec_fallback.assert_not_called()
+                self.assertEqual(popen.call_count, 1)
+                self.assertEqual(proc.signals, [signal.SIGINT])
+                backend.store_cookies.assert_called_once_with(
+                    "WorkGP",
+                    {"portal-userauthcookie": "fresh-portal-token", "saml-username": "alice"},
+                    usergroup="portal:portal-userauthcookie",
+                )
+                backend.clear_stored_cookies.assert_called_once_with("WorkGP")
+            finally:
+                daemon._server.close()
+                await daemon._server.wait_closed()
+
+    def test_linux_worker_fails_closed_when_helper_dies_mid_session(self):
+        from vpn_ui.worker import VPNConnectWorker
+
+        backend_spec = importlib.util.spec_from_file_location(
+            "vpn_ui.platform._test_linux_crash_backend",
+            ROOT / "codebase/ui/src/vpn_ui/platform/backend.py",
+        )
+        linux_backend_mod = importlib.util.module_from_spec(backend_spec)
+        with patch.object(sys, "platform", "linux"):
+            backend_spec.loader.exec_module(linux_backend_mod)
+
+        backend = linux_backend_mod.VPNBackend()
+        backend.get_config = Mock(return_value=("Work", "vpn.example.test", "anyconnect", "fixture-user", "fixture-pass", ""))
+        backend.get_connection = Mock(return_value={})
+        backend.get_stored_cookies = Mock(return_value=None)
+        backend.do_saml_auth = Mock(return_value={"webvpn": "fixture"})
+        backend.store_cookies = Mock(return_value=True)
+        backend.clear_stored_cookies = Mock(return_value=True)
+
+        worker = VPNConnectWorker(backend, "Work")
+        errors = []
+        worker.error.connect(errors.append)
+
+        health = {"result": {"pong": True, "version": "1.3.0"}}
+        with patch.object(sys, "platform", "linux"), \
+                patch.object(backend, "uses_helper_daemon", return_value=True), \
+                patch.object(backend, "_daemon_request", side_effect=[
+                    health,
+                    health,
+                    {"result": {"success": True, "message": "Connected"}},
+                    linux_backend_mod.HelperUnavailableError("Linux helper offline"),
+                ]) as rpc, \
+                patch.object(linux_backend_mod, "core_connect_vpn") as pkexec_fallback:
+            worker.run()
+
+        self.assertEqual([c.args[0] for c in rpc.call_args_list], ["ping", "ping", "connect", "status"])
+        pkexec_fallback.assert_not_called()
+        backend.do_saml_auth.assert_called_once()
+        self.assertEqual(errors, ["Linux helper offline"])
+
 
 class CiscoAnyConnectAuthTests(unittest.TestCase):
     def test_anyconnect_start_url_preserves_custom_tunnel_group_and_defaults_safely(self):

@@ -66,6 +66,14 @@ def _bounded_env(name, default, lower, upper):
         return default
 
 
+def _uses_helper_daemon(backend) -> bool:
+    """Return True when the backend uses the non-blocking privileged helper daemon."""
+    if sys.platform == "darwin":
+        return True
+    probe = getattr(backend, "uses_helper_daemon", None)
+    return callable(probe) and probe() is True
+
+
 class VPNConnectWorker(QObject):
     started = pyqtSignal()
     connected = pyqtSignal(str)
@@ -168,6 +176,7 @@ class VPNConnectWorker(QObject):
         last_connection_error = None
         first_auth_failure = None
         self._connected_at = None
+        use_helper = _uses_helper_daemon(self.backend)
         while not attempts or attempt < attempts:
             if self._cancelled.is_set():
                 break
@@ -186,7 +195,7 @@ class VPNConnectWorker(QObject):
             for candidate in candidates:
                 if self._cancelled.is_set():
                     break
-                if sys.platform == "darwin":
+                if use_helper:
                     # Installation authorizes the helper once. Never start sign-in or
                     # replay authentication when that helper needs attention.
                     self.backend.ensure_helper_available()
@@ -232,10 +241,12 @@ class VPNConnectWorker(QObject):
                               gp_auth_interface=gp_interface,
                               gp_os_version=options.get("gp_os_version") or None,
                               cancel_callback=self._cancelled.is_set)
-                if sys.platform != "darwin":
+                if not use_helper:
                     kwargs.update(disconnect_force_callback=lambda: self._cancel_force,
                                   connected_callback=lambda: self._connected(name),
                                   progress_callback=self.progress.emit)
+                elif sys.platform != "darwin":
+                    kwargs["require_helper"] = True
                 try:
                     stopped = self.backend.connect_vpn(**kwargs)
                 except VPNConnectionError as exc:
@@ -249,7 +260,7 @@ class VPNConnectWorker(QObject):
                         last_connection_error = self._safe_error(exc)
                         self.progress.emit(last_connection_error)
                         stopped = False
-                if sys.platform == "darwin" and stopped:
+                if use_helper and stopped:
                     last_connection_error = None
                     first_auth_failure = None
                     self._connected(name)

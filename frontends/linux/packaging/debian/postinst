@@ -39,7 +39,8 @@ case "${1:-}" in
         # so runtime connections and disconnects require no password prompts.
         if [ "$(id -u)" = "0" ] && [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
             systemctl daemon-reload || true
-            systemctl enable --now ms-sso-openconnect-daemon.service || true
+            systemctl enable ms-sso-openconnect-daemon.service || true
+            systemctl restart ms-sso-openconnect-daemon.service || true
         fi
         ;;
 esac

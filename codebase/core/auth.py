@@ -3403,6 +3403,7 @@ def do_saml_auth(
             os.path.join(home, "Applications", "MS SSO OpenConnect.app", "Contents", "Resources", "browsers"),
         ])
     browser_path_candidates.extend([
+        "/opt/ms-sso-openconnect-ui/browsers",
         "/var/cache/ms-playwright",
         "/opt/ms-playwright",
         "/usr/share/ms-playwright",

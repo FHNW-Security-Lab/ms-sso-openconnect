@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import json
 import os
 import re
 import signal
-import socket
 import subprocess
 import tempfile
 import threading
@@ -15,6 +13,19 @@ from typing import Callable, Optional
 
 from .config import PROTOCOLS
 from .cookies import clear_cookies, store_cookies
+from .daemon_client import (
+    MACOS_DAEMON_SOCKET as DAEMON_SOCKET,
+    MAX_DAEMON_MESSAGE,
+    PERMANENT_DAEMON_ERRORS,
+    connect_via_daemon,
+    daemon_active_connection_name,
+    daemon_available,
+    daemon_disabled as _daemon_disabled,
+    daemon_disconnect,
+    daemon_is_connected,
+    daemon_request,
+    default_socket_path,
+)
 from .platform_info import get_gp_os_version, get_openconnect_binary
 
 # Terminal colors
@@ -25,100 +36,42 @@ CYAN = "\033[36m"
 BOLD = "\033[1m"
 NC = "\033[0m"
 
-DAEMON_SOCKET = "/var/run/ms-sso-openconnect/daemon.sock"
-MAX_DAEMON_MESSAGE = 1024 * 1024
 OPENCONNECT_MACOS_PATHS = (
     "/opt/homebrew/bin/openconnect",
     "/usr/local/bin/openconnect",
     "/usr/bin/openconnect",
 )
-PERMANENT_DAEMON_ERRORS = frozenset({
-    "helper_stopping",
-    "openconnect_missing",
-    "hip_support_missing",
-    "network_support_missing",
-    "invalid_params",
-})
 
 
 def _daemon_socket_path() -> str:
-    return os.environ.get("MS_SSO_DAEMON_SOCKET", DAEMON_SOCKET)
-
-
-def _daemon_disabled() -> bool:
-    return os.environ.get("MS_SSO_DISABLE_DAEMON", "").strip().lower() in {
-        "1", "true", "yes", "on",
-    }
+    return default_socket_path("darwin")
 
 
 def _daemon_request(method: str, params: Optional[dict] = None) -> dict:
     """Exchange one bounded, newline-delimited JSON-RPC message with the macOS helper."""
-    request = {"jsonrpc": "2.0", "method": method, "params": params or {}, "id": 1}
-    payload = json.dumps(request).encode() + b"\n"
-    if len(payload) > MAX_DAEMON_MESSAGE:
-        raise ValueError("Helper request exceeds the message size limit")
-    timeout = 60 if method == "connect" else 20 if method == "disconnect" else 5
-    deadline = time.monotonic() + timeout
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-        sock.settimeout(timeout)
-        sock.connect(_daemon_socket_path())
-        sock.settimeout(max(0.001, deadline - time.monotonic()))
-        sock.sendall(payload)
-        response = bytearray()
-        while b"\n" not in response:
-            if len(response) >= MAX_DAEMON_MESSAGE:
-                raise ValueError("Helper response exceeds the message size limit")
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("Timed out waiting for the VPN helper")
-            sock.settimeout(remaining)
-            chunk = sock.recv(min(65536, MAX_DAEMON_MESSAGE - len(response)))
-            if not chunk:
-                raise ValueError("VPN helper closed an incomplete response")
-            response.extend(chunk)
-    result = json.loads(response.split(b"\n", 1)[0])
-    if (not isinstance(result, dict) or result.get("jsonrpc") != "2.0"
-            or result.get("id") != request["id"]):
-        raise ValueError("Invalid VPN helper response")
-    return result
+    return daemon_request(
+        method,
+        params,
+        socket_path=_daemon_socket_path(),
+        connect_timeout=60,
+    )
 
 
 def _daemon_available() -> bool:
-    if _daemon_disabled():
-        return False
-    try:
-        response = _daemon_request("ping")
-        result = response.get("result")
-        if not isinstance(result, dict) or result.get("pong") is not True:
-            return False
-        version = re.fullmatch(
-            r"(\d+)\.(\d+)\.(\d+)(?:[-+][\w.-]+)?", str(result.get("version", "")),
-        )
-        return version is not None and tuple(map(int, version.groups())) >= (1, 2, 0)
-    except (OSError, ValueError, TypeError):
-        return False
+    return daemon_available(
+        request_fn=_daemon_request,
+        socket_path=_daemon_socket_path(),
+    )
 
 
 def is_connected() -> bool:
-    if not _daemon_available():
-        return False
-    try:
-        result = _daemon_request("status").get("result")
-        return isinstance(result, dict) and result.get("connected") is True
-    except (OSError, ValueError, TypeError):
-        return False
+    return _daemon_available() and daemon_is_connected(request_fn=_daemon_request)
 
 
 def active_connection_name() -> Optional[str]:
     if not _daemon_available():
         return None
-    try:
-        result = _daemon_request("status").get("result")
-        if isinstance(result, dict) and result.get("connected") is True:
-            return result.get("connection_name")
-    except (OSError, ValueError, TypeError):
-        pass
-    return None
+    return daemon_active_connection_name(request_fn=_daemon_request)
 
 
 def _find_macos_openconnect(protocol: str) -> str:
@@ -146,66 +99,29 @@ def _connect_via_daemon(
     gp_os_version: Optional[str] = None,
     disconnect_force_callback: Optional[Callable[[], bool]] = None,
 ) -> bool:
-    if cancel_callback and cancel_callback():
-        return True
-    print(f"\n{GREEN}Connecting to VPN via macOS helper (no sudo required)...{NC}\n")
-    response = _daemon_request("connect", {
-        "address": vpn_server,
-        "protocol": protocol,
-        "cookies": cookies,
-        "no_dtls": no_dtls,
-        "username": username,
-        "connection_name": connection_name,
-        "cached_usergroup": cached_usergroup,
-        "gp_auth_interface": gp_auth_interface,
-        "gp_os_version": gp_os_version,
-    })
-    error = response.get("error")
-    if isinstance(error, dict):
-        if error.get("code") == -32602:
-            raise RuntimeError(error.get("message") or "Invalid VPN connection parameters")
-        print(f"{YELLOW}VPN helper error: {error.get('message', 'unknown error')}{NC}")
-        return False
-    result = response.get("result")
-    if not isinstance(result, dict):
-        return False
-    if not result.get("success"):
-        code = result.get("error_code", "")
-        message = result.get("message") or "VPN connection failed"
-        exit_status = result.get("exit_status")
-        if code == "openconnect_exit" and type(exit_status) is int:
-            message += f" (exit status {exit_status})"
-        print(f"{YELLOW}{message}{NC}")
-        if code in PERMANENT_DAEMON_ERRORS:
-            raise RuntimeError(message)
-        return False
-
-    if cancel_callback and cancel_callback():
-        disconnect(force=bool(disconnect_force_callback and disconnect_force_callback()))
-        return True
-
-    if progress_callback:
-        progress_callback("VPN tunnel established")
-    if connected_callback:
-        connected_callback()
-
-    try:
-        while True:
-            if cancel_callback and cancel_callback():
-                force = bool(disconnect_force_callback and disconnect_force_callback())
-                disconnect(force=force)
-                return True
-            try:
-                status = _daemon_request("status").get("result")
-                if not isinstance(status, dict) or not status.get("connected"):
-                    return False
-            except (OSError, ValueError, TypeError):
-                return False
-            time.sleep(1.0)
-    except KeyboardInterrupt:
-        print()
-        disconnect(force=False)
-        return True
+    return connect_via_daemon(
+        vpn_server,
+        protocol,
+        cookies,
+        request_fn=_daemon_request,
+        disconnect_fn=disconnect,
+        store_cookies_fn=store_cookies,
+        sleep_fn=lambda seconds: time.sleep(seconds),
+        no_dtls=no_dtls,
+        username=username,
+        connection_name=connection_name,
+        cached_usergroup=cached_usergroup,
+        cancel_callback=cancel_callback,
+        connected_callback=connected_callback,
+        progress_callback=progress_callback,
+        gp_auth_interface=gp_auth_interface,
+        gp_os_version=gp_os_version,
+        disconnect_force_callback=disconnect_force_callback,
+        poll_interval=1.0,
+        banner=f"\n{GREEN}Connecting to VPN via macOS helper (no sudo required)...{NC}\n",
+        warn_prefix=YELLOW,
+        warn_suffix=NC,
+    )
 
 
 def connect_vpn(
@@ -378,26 +294,17 @@ def disconnect(force: bool = False) -> bool:
     """Stop the active VPN connection cleanly on macOS."""
     if _daemon_available():
         try:
-            active_name = None
-            if not force:
-                try:
-                    status = _daemon_request("status").get("result")
-                    if isinstance(status, dict):
-                        active_name = status.get("connection_name")
-                except (OSError, ValueError, TypeError):
-                    pass
-            response = _daemon_request("disconnect", {"force": force})
-            result = response.get("result")
-            if isinstance(result, dict) and result.get("success") is True:
+            ok, _code, message = daemon_disconnect(
+                force=force,
+                request_fn=_daemon_request,
+                clear_cookies_fn=clear_cookies,
+            )
+            if ok:
                 if force:
-                    clear_cookies()
                     print(f"{GREEN}VPN disconnected and session terminated.{NC}")
                 else:
-                    if active_name:
-                        clear_cookies(active_name)
                     print(f"{GREEN}VPN disconnected.{NC}")
                 return True
-            message = result.get("message") if isinstance(result, dict) else "Failed to disconnect"
             print(f"{YELLOW}{message}{NC}")
             return False
         except (OSError, ValueError, TypeError):

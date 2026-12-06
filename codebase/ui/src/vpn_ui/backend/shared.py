@@ -290,9 +290,12 @@ class SharedBackendMixin:
                 host = host.split(":", 1)[0]
             return host
 
+        from core.connect import active_connection_name
+        active = active_connection_name()
+        if active:
+            return active
         if sys.platform != "darwin":
-            from core.connect import active_connection_name
-            return active_connection_name()
+            return None
 
         if not self.is_connected():
             return None
