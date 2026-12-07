@@ -53,6 +53,19 @@ HELPER_INVALID_PARAMS_MESSAGE = (
     else "The Linux VPN helper rejected the connection settings. "
     "Check the server address, protocol and authentication settings."
 )
+SAFE_INVALID_PARAM_REASONS = frozenset({
+    "Unsupported connection option",
+    "Invalid VPN address",
+    "Unsupported VPN protocol",
+    "Invalid no_dtls option",
+    "Invalid GlobalProtect authentication interface",
+    "Invalid GlobalProtect cookie group",
+    "VPN authentication returned no cookies",
+    "Invalid cookie name",
+    "Invalid cookie value",
+    "GlobalProtect authentication returned no usable cookie",
+    "AnyConnect authentication returned no usable cookies",
+})
 
 
 def _connection_error(result: dict) -> VPNConnectionError:
@@ -107,8 +120,12 @@ class VPNBackend(SharedBackendMixin):
         result = response.get("result") if isinstance(response, dict) else None
         error = response.get("error") if isinstance(response, dict) else None
         if isinstance(error, dict) and error.get("code") == -32602:
+            raw_reason = error.get("message")
+            message = HELPER_INVALID_PARAMS_MESSAGE
+            if isinstance(raw_reason, str) and raw_reason in SAFE_INVALID_PARAM_REASONS:
+                message = f"{HELPER_INVALID_PARAMS_MESSAGE} ({raw_reason})"
             raise VPNConnectionError(
-                HELPER_INVALID_PARAMS_MESSAGE,
+                message,
                 error_code="invalid_params",
             )
         if (

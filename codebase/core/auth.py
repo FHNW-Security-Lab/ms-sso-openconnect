@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import html
 import json
 import os
 import re
@@ -18,6 +19,7 @@ import time
 import urllib.parse
 import urllib.request
 import unicodedata
+import uuid
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from typing import Callable, Optional
@@ -2784,6 +2786,105 @@ def _should_submit_totp_for_control(
     )
 
 
+def _valid_gp_token(value: Optional[str]) -> Optional[str]:
+    """Return a clean non-placeholder GlobalProtect token/username or None."""
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if (
+        not cleaned
+        or cleaned.lower() in {"empty", "null", "none"}
+        or any(c in cleaned for c in "\r\n\0")
+    ):
+        return None
+    return cleaned
+
+
+def _extract_gp_callback_artifacts(text: Optional[str]) -> dict[str, str]:
+    """Extract GlobalProtect cookies/username from ACS HTML, XML, or globalprotectcallback URIs.
+
+    Supports:
+    - Embedded/comment XML tags: <prelogin-cookie>, <portal-userauthcookie>, <saml-username>
+    - globalprotectcallback: plaintext query params (e.g. cas-as=1&un=...&token=...)
+    - globalprotectcallback:<base64> payloads decoding to XML/HTML or query strings
+    """
+    if not isinstance(text, str) or not text:
+        return {}
+    found: dict[str, str] = {}
+
+    def _merge_tag_matches(blob: str) -> None:
+        tag_map = (
+            ("prelogin_cookie", r"<prelogin-cookie>\s*([^<]+?)\s*</prelogin-cookie>"),
+            ("portal_userauthcookie", r"<portal-userauthcookie>\s*([^<]+?)\s*</portal-userauthcookie>"),
+            ("saml_username", r"<saml-username>\s*([^<]+?)\s*</saml-username>"),
+        )
+        for dest, pattern in tag_map:
+            if dest in found:
+                continue
+            match = re.search(pattern, blob, flags=re.IGNORECASE | re.DOTALL)
+            if match:
+                val = _valid_gp_token(html.unescape(match.group(1)))
+                if val:
+                    found[dest] = val
+        if "saml_username" not in found and (
+            "prelogin_cookie" in found or "portal_userauthcookie" in found
+        ):
+            match = re.search(r"<user>\s*([^<]+?)\s*</user>", blob, flags=re.IGNORECASE | re.DOTALL)
+            if match:
+                val = _valid_gp_token(html.unescape(match.group(1)))
+                if val:
+                    found["saml_username"] = val
+
+    def _merge_query_params(blob: str) -> None:
+        candidate = blob.lstrip("?")
+        if "=" not in candidate and ("%3d" in candidate.lower()):
+            candidate = urllib.parse.unquote(candidate)
+        if "=" not in candidate:
+            return
+        parsed = urllib.parse.parse_qs(candidate, keep_blank_values=False)
+        lowered = {k.lower(): v[0] for k, v in parsed.items() if v}
+        for key in ("prelogin-cookie", "prelogin_cookie", "token"):
+            if "prelogin_cookie" not in found and key in lowered:
+                val = _valid_gp_token(lowered[key])
+                if val:
+                    found["prelogin_cookie"] = val
+        for key in ("portal-userauthcookie", "portal_userauthcookie"):
+            if "portal_userauthcookie" not in found and key in lowered:
+                val = _valid_gp_token(lowered[key])
+                if val:
+                    found["portal_userauthcookie"] = val
+        for key in ("saml-username", "saml_username", "un", "user", "username"):
+            if "saml_username" not in found and key in lowered:
+                val = _valid_gp_token(lowered[key])
+                if val:
+                    found["saml_username"] = val
+
+    _merge_tag_matches(text)
+
+    for raw_payload in re.findall(r"globalprotectcallback:([^\s\"'<>]+)", text, flags=re.IGNORECASE):
+        payload = html.unescape(raw_payload).lstrip("/?")
+        if not payload:
+            continue
+        _merge_query_params(payload)
+        if "prelogin_cookie" in found and "saml_username" in found:
+            break
+        # Try decoding base64 payload (PAN-OS default-browser callback wraps XML or query text).
+        b64_candidate = urllib.parse.unquote(payload).strip()
+        if b64_candidate and len(b64_candidate) >= 8:
+            padded = b64_candidate + "=" * (-len(b64_candidate) % 4)
+            for decoder in (base64.b64decode, base64.urlsafe_b64decode):
+                try:
+                    decoded = decoder(padded).decode("utf-8", errors="ignore")
+                except Exception:
+                    continue
+                if decoded and any(tok in decoded.lower() for tok in ("prelogin", "portal", "saml", "token=", "cas-as=")):
+                    _merge_tag_matches(decoded)
+                    _merge_query_params(decoded)
+                    break
+
+    return found
+
+
 def _merge_saml_artifacts(
     cookies: dict[str, str],
     saml_result: dict,
@@ -2884,6 +2985,31 @@ def _detect_desktop_user() -> Optional[str]:
         return None
 
 
+def _create_ssl_context() -> ssl.SSLContext:
+    """Create a verified TLS context that also works inside frozen macOS app bundles."""
+    ctx = ssl.create_default_context()
+    if sys.platform == "darwin":
+        paths = ssl.get_default_verify_paths()
+        cafile = paths.cafile or paths.openssl_cafile
+        if not cafile or not os.path.exists(cafile):
+            if os.path.exists("/etc/ssl/cert.pem"):
+                ctx.load_verify_locations(cafile="/etc/ssl/cert.pem")
+    return ctx
+
+
+def _gp_prelogin_host_id(hostname: Optional[str] = None) -> str:
+    """Return a deterministic PAN-OS-safe UUID host-id.
+
+    PAN-OS rejects dotted hostnames (e.g. Mac.fritz.box or MacBook.local) in
+    prelogin.esp with 'Missing or invalid prelogin input parameters', whereas
+    the native GlobalProtect client sends a UUID.
+    """
+    raw = (
+        hostname if hostname is not None else (socket.gethostname() or "localhost")
+    ).strip() or "localhost"
+    return str(uuid.uuid5(uuid.NAMESPACE_DNS, raw))
+
+
 def _get_gp_prelogin(
     server: str,
     debug: bool = False,
@@ -2906,18 +3032,25 @@ def _get_gp_prelogin(
     os_version = str(gp_os_version or "").strip()
     if not os_version or os_version.lower() == "auto":
         os_version = get_gp_os_version()
-    host_id = socket.gethostname() or "localhost"
-    request_params = {
-        "tmp": "tmp",
-        "clientVer": "4100",
-        "clientos": client_os,
-        "os-version": os_version,
-        "host-id": host_id,
-        "ipv6-support": "yes",
-        "default-browser": "1",
-        "cas-support": "yes",
-    }
-    request_body = urllib.parse.urlencode(request_params).encode("utf-8")
+    host_id = _gp_prelogin_host_id()
+    default_browser = os.environ.get("MS_SSO_GP_DEFAULT_BROWSER", "0").strip()
+    if default_browser not in {"0", "1"}:
+        default_browser = "0"
+    default_browser_modes = (default_browser, "1") if default_browser == "0" else ("1",)
+
+    def _build_prelogin_params(mode: str) -> dict[str, str]:
+        return {
+            "tmp": "tmp",
+            "clientVer": "4100",
+            "clientos": client_os,
+            "os-version": os_version,
+            "host-id": host_id,
+            "ipv6-support": "yes",
+            "default-browser": mode,
+            "cas-support": "yes",
+        }
+
+    request_params = _build_prelogin_params(default_browser_modes[0])
     try:
         retries = max(1, int(retry_env))
     except Exception:
@@ -2928,39 +3061,52 @@ def _get_gp_prelogin(
         retry_delay = 2.0
 
     last_err = None
-    for attempt in range(1, retries + 1):
-        try:
-            ctx = ssl.create_default_context()
-            req = urllib.request.Request(url, data=request_body, method="POST")
-            req.add_header("User-Agent", "PAN GlobalProtect")
-            req.add_header("Content-Type", "application/x-www-form-urlencoded")
-            with urllib.request.urlopen(req, timeout=10, context=ctx) as resp:
-                if resp.status != 200:
-                    raise Exception(f"prelogin.esp returned HTTP {resp.status}")
-                content = resp.read().decode("utf-8")
-                root = ET.fromstring(content)
-                prelogin_cookie = None
-                saml_request = None
-                gateway_ip = None
-                for elem in root.iter():
-                    if elem.tag == "prelogin-cookie":
-                        prelogin_cookie = elem.text
-                    elif elem.tag == "saml-request":
-                        saml_request = elem.text
-                    elif elem.tag == "server-ip":
-                        gateway_ip = elem.text
-                return prelogin_cookie, saml_request, gateway_ip
-        except Exception as e:
-            last_err = e
-            if debug:
-                print(f"[DEBUG] prelogin.esp error (attempt {attempt}/{retries}): {e}")
-            if attempt < retries:
-                time.sleep(retry_delay)
+    for mode in default_browser_modes:
+        request_params = _build_prelogin_params(mode)
+        request_body = urllib.parse.urlencode(request_params).encode("utf-8")
+        for attempt in range(1, retries + 1):
+            try:
+                ctx = _create_ssl_context()
+                req = urllib.request.Request(url, data=request_body, method="POST")
+                req.add_header("User-Agent", "PAN GlobalProtect")
+                req.add_header("Content-Type", "application/x-www-form-urlencoded")
+                with urllib.request.urlopen(req, timeout=10, context=ctx) as resp:
+                    if resp.status != 200:
+                        raise Exception(f"prelogin.esp returned HTTP {resp.status}")
+                    content = resp.read().decode("utf-8")
+                    root = ET.fromstring(content)
+                    prelogin_cookie = None
+                    saml_request = None
+                    gateway_ip = None
+                    for elem in root.iter():
+                        if elem.tag == "prelogin-cookie":
+                            prelogin_cookie = elem.text
+                        elif elem.tag == "saml-request":
+                            saml_request = elem.text
+                        elif elem.tag == "server-ip":
+                            gateway_ip = elem.text
+                    if prelogin_cookie or saml_request or mode == default_browser_modes[-1]:
+                        return prelogin_cookie, saml_request, gateway_ip
+                    if debug:
+                        print(
+                            f"[DEBUG] prelogin.esp with default-browser={mode} returned no SAML request; "
+                            "retrying with default-browser=1"
+                        )
+                    break
+            except Exception as e:
+                last_err = e
+                if debug:
+                    print(f"[DEBUG] prelogin.esp error (attempt {attempt}/{retries}): {e}")
+                if attempt < retries:
+                    time.sleep(retry_delay)
+        else:
+            # All retries failed for this mode; try fallback mode if available.
+            continue
 
     # Some portals are stricter and still expect the legacy GET prelogin call.
     fallback_url = f"{url}?{urllib.parse.urlencode(request_params)}"
     try:
-        ctx = ssl.create_default_context()
+        ctx = _create_ssl_context()
         req = urllib.request.Request(fallback_url)
         req.add_header("User-Agent", "PAN GlobalProtect")
         with urllib.request.urlopen(req, timeout=10, context=ctx) as resp:
@@ -3048,7 +3194,7 @@ def _get_anyconnect_sso_v2_prelogin(
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with urllib.request.urlopen(req, timeout=10, context=_create_ssl_context()) as resp:
             xml_text = resp.read(262144).decode("utf-8", errors="replace")
     except Exception as exc:
         if debug:
@@ -3113,7 +3259,7 @@ def _exchange_anyconnect_sso_v2_token(
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with urllib.request.urlopen(req, timeout=15, context=_create_ssl_context()) as resp:
             xml_text = resp.read(262144).decode("utf-8", errors="replace")
     except Exception as exc:
         if debug:
@@ -3598,9 +3744,60 @@ def do_saml_auth(
         def _collect_vpn_cookies() -> dict[str, str]:
             vpn_cookies = {}
             for c in context.cookies():
-                if c.get("value") and _cookie_domain_matches(c.get("domain", "")):
-                    vpn_cookies[c["name"]] = c["value"]
+                name = c.get("name")
+                value = c.get("value")
+                if (
+                    isinstance(name, str)
+                    and isinstance(value, str)
+                    and name
+                    and value
+                    and not any(ch in name for ch in "\r\n\0=;\t ")
+                    and not any(ch in value for ch in "\r\n\0")
+                    and _cookie_domain_matches(c.get("domain", ""))
+                ):
+                    vpn_cookies[name] = value
             return vpn_cookies
+
+        def _record_gp_artifacts(artifacts: dict[str, str]) -> bool:
+            if not artifacts:
+                return False
+            for key in ("prelogin_cookie", "portal_userauthcookie", "saml_username"):
+                val = _valid_gp_token(artifacts.get(key))
+                if val and not saml_result.get(key):
+                    saml_result[key] = val
+            return bool(
+                saml_result.get("prelogin_cookie")
+                or saml_result.get("portal_userauthcookie")
+            )
+
+        def _filter_gp_cookies(cookies: dict[str, str]) -> dict[str, str]:
+            gp_keys = (
+                "prelogin-cookie",
+                "portal-userauthcookie",
+                "portal_userauthcookie",
+                "saml-username",
+                "_gateway_ip",
+                "SVPNCOOKIE",
+            )
+            return {k: cookies[k] for k in gp_keys if cookies.get(k)}
+
+        def _inspect_gp_page_content() -> bool:
+            if protocol != "gp" or _auth_capture_complete():
+                return _auth_capture_complete()
+            try:
+                page_url = page.url or ""
+            except Exception:
+                page_url = ""
+            if page_url.lower().startswith("globalprotectcallback:"):
+                if _record_gp_artifacts(_extract_gp_callback_artifacts(page_url)):
+                    return True
+            if not _is_vpn_url(page_url):
+                return False
+            try:
+                content = page.content()
+            except Exception:
+                return False
+            return _record_gp_artifacts(_extract_gp_callback_artifacts(content))
 
         anyconnect_sso_v2: Optional[dict] = None
         anyconnect_webvpn_seen_at: Optional[float] = None
@@ -3685,19 +3882,39 @@ def do_saml_auth(
 
         def _wait_for_vpn_callback(timeout_ms: int = 60000) -> None:
             _raise_if_cancelled()
-            if _is_vpn_url(page.url) and protocol != "anyconnect":
-                return
             if _auth_capture_complete():
                 return
+            if protocol == "gp" and _inspect_gp_page_content():
+                return
+            if protocol not in {"anyconnect", "gp"} and _is_vpn_url(page.url):
+                return
             deadline = time.time() + (timeout_ms / 1000.0)
+            gp_vpn_landed_at = (
+                time.monotonic() if (protocol == "gp" and _is_vpn_url(page.url)) else None
+            )
             while time.time() < deadline:
                 _raise_if_cancelled()
                 if _auth_capture_complete():
                     return
-                if _is_vpn_url(page.url) and protocol != "anyconnect":
+                if protocol == "gp":
+                    if _inspect_gp_page_content():
+                        return
+                    if _is_vpn_url(page.url):
+                        if gp_vpn_landed_at is None:
+                            gp_vpn_landed_at = time.monotonic()
+                        elif time.monotonic() - gp_vpn_landed_at >= 12.0:
+                            # Landed on the GP VPN host without receiving a cookie/callback.
+                            return
+                elif protocol != "anyconnect" and _is_vpn_url(page.url):
                     return
-                if vpn_request_event.wait(timeout=0.05):
-                    if protocol != "anyconnect" or _auth_capture_complete():
+                # Pump Playwright's event loop so handle_response/handle_request_failed
+                # fire for in-flight ACS responses and globalprotectcallback redirects.
+                try:
+                    page.wait_for_timeout(100)
+                except Exception:
+                    time.sleep(0.1)
+                if vpn_request_event.is_set():
+                    if _auth_capture_complete():
                         return
                     vpn_request_event.clear()
 
@@ -3800,6 +4017,10 @@ def do_saml_auth(
                         f"path={parsed_request.path or '/'} method={request.method}"
                     )
             microsoft_credential_lookup.started(request)
+            if protocol == "gp" and (request.url or "").lower().startswith("globalprotectcallback:"):
+                _record_gp_artifacts(_extract_gp_callback_artifacts(request.url))
+                vpn_request_event.set()
+                ui_change_event.set()
             if _is_vpn_url(request.url):
                 vpn_request_event.set()
                 ui_change_event.set()
@@ -3821,9 +4042,11 @@ def do_saml_auth(
                             if debug:
                                 print(f"    [DEBUG] Captured SAMLResponse ({len(saml_result['saml_response'])} chars)")
                         if "prelogin-cookie" in params:
-                            saml_result["prelogin_cookie"] = params["prelogin-cookie"][0]
-                            if debug:
-                                print(f"    [DEBUG] Captured prelogin-cookie from POST")
+                            val = _valid_gp_token(params["prelogin-cookie"][0])
+                            if val:
+                                saml_result["prelogin_cookie"] = val
+                                if debug:
+                                    print("    [DEBUG] Captured prelogin-cookie from POST")
                     except Exception as e:
                         if debug:
                             print(f"    [DEBUG] Error parsing POST: {e}")
@@ -3845,7 +4068,7 @@ def do_saml_auth(
                 return
             ui_change_event.set()
             try:
-                headers = response.headers
+                headers = {str(k).lower(): v for k, v in (response.headers or {}).items()}
                 if debug:
                     parsed_response = urllib.parse.urlsplit(response.url)
                     print(
@@ -3868,17 +4091,40 @@ def do_saml_auth(
                             "    [DEBUG] Auth response headers present: "
                             f"{auth_header_names}"
                         )
-                if "prelogin-cookie" in headers:
-                    saml_result["prelogin_cookie"] = headers["prelogin-cookie"]
-                if "saml-username" in headers:
-                    saml_result["saml_username"] = headers["saml-username"]
-                if "portal-userauthcookie" in headers:
-                    saml_result["portal_userauthcookie"] = headers["portal-userauthcookie"]
+                prelogin_val = _valid_gp_token(headers.get("prelogin-cookie"))
+                if prelogin_val:
+                    saml_result["prelogin_cookie"] = prelogin_val
+                saml_user_val = _valid_gp_token(headers.get("saml-username"))
+                if saml_user_val:
+                    saml_result["saml_username"] = saml_user_val
+                portal_val = _valid_gp_token(headers.get("portal-userauthcookie"))
+                if portal_val:
+                    saml_result["portal_userauthcookie"] = portal_val
+                location = headers.get("location") or ""
+                if protocol == "gp" and "globalprotectcallback:" in location.lower():
+                    _record_gp_artifacts(_extract_gp_callback_artifacts(location))
+                if (
+                    protocol == "gp"
+                    and (not _auth_capture_complete() or not saml_result.get("saml_username"))
+                    and 200 <= response.status < 400
+                ):
+                    ctype = (headers.get("content-type") or "").lower()
+                    if not ctype or any(tok in ctype for tok in ("html", "xml", "text", "plain")):
+                        try:
+                            body = response.text()
+                        except Exception:
+                            body = ""
+                        if body:
+                            _record_gp_artifacts(_extract_gp_callback_artifacts(body))
             except Exception:
                 pass
 
         def handle_request_failed(request):
             sensitive_dispatch_evidence.request_failed(request)
+            if protocol == "gp" and (request.url or "").lower().startswith("globalprotectcallback:"):
+                _record_gp_artifacts(_extract_gp_callback_artifacts(request.url))
+                vpn_request_event.set()
+                ui_change_event.set()
             if microsoft_credential_lookup.finished(request):
                 ui_change_event.set()
 
@@ -3894,6 +4140,9 @@ def do_saml_auth(
                     committed_origin = _canonical_https_origin(frame.url)
             except Exception:
                 is_main_frame = False
+            if protocol == "gp" and (frame.url or "").lower().startswith("globalprotectcallback:"):
+                _record_gp_artifacts(_extract_gp_callback_artifacts(frame.url))
+                vpn_request_event.set()
             if is_main_frame:
                 microsoft_credential_lookup.reset()
                 sensitive_dispatch_evidence.main_frame_navigated(
@@ -5760,11 +6009,9 @@ def do_saml_auth(
             _wait_until_ready(0.5)
             _raise_if_cancelled()
             if _is_vpn_url(page.url):
-                all_cookies = context.cookies()
-                session_cookies = {}
-                for c in all_cookies:
-                    if c.get("value") and _cookie_domain_matches(c.get("domain", "")):
-                        session_cookies[c["name"]] = c["value"]
+                if protocol == "gp":
+                    _inspect_gp_page_content()
+                session_cookies = _collect_vpn_cookies()
 
                 has_session = (
                     _has_usable_auth_artifact(session_cookies)
@@ -5778,6 +6025,8 @@ def do_saml_auth(
                         gp_prelogin_cookie,
                         gp_gateway_ip,
                     )
+                    if protocol == "gp":
+                        session_cookies = _filter_gp_cookies(session_cookies)
                     _close_context()
                     return session_cookies
 
@@ -8909,6 +9158,8 @@ def do_saml_auth(
                 )
 
             # Collect cookies
+            if protocol == "gp":
+                _inspect_gp_page_content()
             all_cookies = context.cookies()
             vpn_cookies = _collect_vpn_cookies()
 
@@ -8923,6 +9174,19 @@ def do_saml_auth(
             # Avoid returning only helper metadata without a real auth artifact
             if set(vpn_cookies.keys()) == {"_gateway_ip"}:
                 vpn_cookies = {}
+            if protocol == "gp":
+                if _has_usable_auth_artifact(vpn_cookies):
+                    # Keep only GlobalProtect auth artifacts so unrelated site cookies
+                    # on the parent domain cannot violate daemon validation or bloat IPC.
+                    vpn_cookies = _filter_gp_cookies(vpn_cookies)
+                else:
+                    _report_progress(f"authentication-incomplete host={_page_host()}")
+                    if debug:
+                        print(
+                            "    [DEBUG] Ignoring incomplete GlobalProtect auth result "
+                            f"(cookies={list(vpn_cookies.keys())})"
+                        )
+                    vpn_cookies = {}
             if protocol == "anyconnect" and anyconnect_sso_v2:
                 token_name = anyconnect_sso_v2.get("token_cookie_name") or "acSamlv2Token"
                 sso_token = vpn_cookies.get(token_name)

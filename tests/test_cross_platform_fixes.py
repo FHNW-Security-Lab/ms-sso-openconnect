@@ -472,6 +472,162 @@ class CiscoAnyConnectAuthTests(unittest.TestCase):
             finally:
                 browser.close()
 
+    def test_gp_callback_artifact_extractor_handles_all_panos_formats(self):
+        import base64
+
+        # 1. PAN-OS HTML comment format
+        html_comment = (
+            "<html><body><!-- <saml-auth-status>1</saml-auth-status>"
+            "<prelogin-cookie>cookie-from-comment</prelogin-cookie>"
+            "<saml-username>alice@unibas.ch</saml-username> --></body></html>"
+        )
+        self.assertEqual(
+            auth._extract_gp_callback_artifacts(html_comment),
+            {"prelogin_cookie": "cookie-from-comment", "saml_username": "alice@unibas.ch"},
+        )
+
+        # 2. PAN-OS default-browser plaintext globalprotectcallback:cas-as=1 URI
+        meta_plain = (
+            '<meta http-equiv="refresh" content="0;url=globalprotectcallback:'
+            'cas-as=1&amp;un=alice%40unibas.ch&amp;token=tok-cas-123">'
+        )
+        self.assertEqual(
+            auth._extract_gp_callback_artifacts(meta_plain),
+            {"prelogin_cookie": "tok-cas-123", "saml_username": "alice@unibas.ch"},
+        )
+
+        # 3. PAN-OS default-browser base64 XML globalprotectcallback:<b64>
+        xml_payload = base64.b64encode(
+            b"<prelogin-cookie>tok-b64-xml</prelogin-cookie><saml-username>bob@unibas.ch</saml-username>"
+        ).decode()
+        self.assertEqual(
+            auth._extract_gp_callback_artifacts(f'location.href="globalprotectcallback:{xml_payload}"'),
+            {"prelogin_cookie": "tok-b64-xml", "saml_username": "bob@unibas.ch"},
+        )
+
+        # 4. PAN-OS default-browser base64 query globalprotectcallback:<b64>
+        qs_payload = base64.b64encode(b"cas-as=1&un=carol%40unibas.ch&token=tok-b64-qs").decode()
+        self.assertEqual(
+            auth._extract_gp_callback_artifacts(f"globalprotectcallback:{qs_payload}"),
+            {"prelogin_cookie": "tok-b64-qs", "saml_username": "carol@unibas.ch"},
+        )
+
+        # 5. Placeholder "empty" tokens are ignored
+        self.assertEqual(
+            auth._extract_gp_callback_artifacts("<prelogin-cookie>empty</prelogin-cookie>"),
+            {},
+        )
+
+    def test_gp_prelogin_uses_embedded_browser_mode_and_falls_back_to_default_browser(self):
+        calls = []
+
+        class FakeResp:
+            def __init__(self, body):
+                self.status = 200
+                self._body = body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                pass
+
+            def read(self):
+                return self._body
+
+        def fake_urlopen(req, timeout=10, context=None):
+            calls.append(req.data.decode("utf-8"))
+            if "default-browser=0" in calls[-1]:
+                return FakeResp(b"<prelogin-response><status>Error</status></prelogin-response>")
+            return FakeResp(
+                b"<prelogin-response><status>Success</status>"
+                b"<saml-request>aHR0cHM6Ly9sb2dpbi5leGFtcGxlLnRlc3Qv</saml-request></prelogin-response>"
+            )
+
+        with patch.object(auth.socket, "gethostname", return_value="Mac.fritz.box"), \
+                patch.object(auth.urllib.request, "urlopen", side_effect=fake_urlopen):
+            cookie, saml_req, gw_ip = auth._get_gp_prelogin("vpn.unibas.ch")
+        self.assertIsNone(cookie)
+        self.assertEqual(saml_req, "aHR0cHM6Ly9sb2dpbi5leGFtcGxlLnRlc3Qv")
+        self.assertIsNone(gw_ip)
+        self.assertEqual(len(calls), 2)
+        self.assertIn("default-browser=0", calls[0])
+        self.assertIn("default-browser=1", calls[1])
+        # Dotted hostnames like Mac.fritz.box must never be sent raw to PAN-OS prelogin.esp.
+        self.assertNotIn("Mac.fritz.box", calls[0])
+        self.assertIn("host-id=" + auth._gp_prelogin_host_id("Mac.fritz.box"), calls[0])
+
+    def test_gp_acs_response_with_globalprotectcallback_and_delayed_headers_is_captured(self):
+        import base64
+        from contextlib import ExitStack, nullcontext
+        from types import SimpleNamespace
+        from urllib.parse import urlsplit
+        from playwright.sync_api import sync_playwright
+
+        start_url = "https://login.microsoftonline.com/unibas/saml2"
+        acs_url = "https://vpn.unibas.ch/SAML20/SP/ACS"
+        b64_cb = base64.b64encode(
+            b"<prelogin-cookie>unibas-real-cookie</prelogin-cookie>"
+            b"<saml-username>alice@unibas.ch</saml-username>"
+        ).decode()
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True, args=["--no-sandbox"])
+            context = browser.new_context()
+            try:
+                def route_request(route):
+                    req = route.request
+                    parsed = urlsplit(req.url)
+                    if req.url == start_url:
+                        # Immediately simulate IdP posting SAMLResponse to GlobalProtect ACS
+                        route.fulfill(
+                            content_type="text/html",
+                            body=f"""
+                                <form method="post" action="{acs_url}">
+                                  <input name="SAMLResponse" value="fake-saml-assertion">
+                                </form>
+                                <script>document.querySelector('form').submit();</script>
+                            """,
+                        )
+                    elif parsed.hostname == "vpn.unibas.ch" and parsed.path == "/SAML20/SP/ACS":
+                        # PAN-OS default-browser ACS response without HTTP prelogin-cookie header,
+                        # delivering credentials via HTML globalprotectcallback meta-refresh.
+                        route.fulfill(
+                            status=200,
+                            content_type="text/html",
+                            body=(
+                                '<html><head><meta http-equiv="refresh" '
+                                f'content="0;url=globalprotectcallback:{b64_cb}">'
+                                "</head><body>Authentication Complete</body></html>"
+                            ),
+                        )
+                    else:
+                        route.abort()
+
+                context.route("**/*", route_request)
+                chromium = SimpleNamespace(
+                    executable_path=p.chromium.executable_path,
+                    launch_persistent_context=lambda *args, **kwargs: context,
+                )
+                with ExitStack() as stack:
+                    stack.enter_context(patch.object(auth, "sync_playwright", lambda: nullcontext(SimpleNamespace(chromium=chromium))))
+                    stack.enter_context(patch.object(
+                        auth, "_get_gp_prelogin",
+                        lambda *args, **kwargs: (None, base64.b64encode(start_url.encode()).decode(), None),
+                    ))
+                    stack.enter_context(patch.object(auth, "_parse_saml_timeout", lambda protocol: 10.0))
+                    result = auth.do_saml_auth(
+                        "vpn.unibas.ch", "alice@unibas.ch", "fixture-password",
+                        protocol="gp", disable_browser_session_cache=True,
+                    )
+            finally:
+                context.close()
+                browser.close()
+
+        self.assertEqual(result.get("prelogin-cookie"), "unibas-real-cookie")
+        self.assertEqual(result.get("saml-username"), "alice@unibas.ch")
+        self.assertNotIn("SAMLResponse", result)
+
 
 if __name__ == "__main__":
     unittest.main()

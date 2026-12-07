@@ -156,10 +156,13 @@ class VPNConnectWorker(QObject):
             self.finished.emit(False, f"Connection '{self.connection_name}' not found")
             return
         name, address, protocol, username, password, totp_secret = config
+        address = (address or "").strip()
         self._diagnostic_secrets.update(value for value in (password, totp_secret)
                                         if isinstance(value, str) and value)
         options = self.backend.get_connection(name) or {}
-        gp_interface = options.get("gp_auth_interface", "portal")
+        gp_interface = (options.get("gp_auth_interface") or "portal").strip().lower()
+        if gp_interface not in ("portal", "gateway"):
+            gp_interface = "portal"
         attempts = _bounded_env("MS_SSO_RECONNECT_MAX_ATTEMPTS", 0, 0, 1000)
         delay = _bounded_env("MS_SSO_RECONNECT_DELAY_SECONDS", 5, 0, 300)
         auto_reconnect = options.get("auto_reconnect", True) and not self.single_attempt
