@@ -18,8 +18,14 @@ fi
 # Fallback to $HOME if lookup failed
 REAL_HOME="${REAL_HOME:-$HOME}"
 
-# Use the real user's playwright cache
-export PLAYWRIGHT_BROWSERS_PATH="$REAL_HOME/.cache/ms-playwright"
+# Use the real user's playwright cache, or reuse macOS app-bundled Chromium if present
+if [ -z "${PLAYWRIGHT_BROWSERS_PATH:-}" ]; then
+    if [[ "$OSTYPE" == "darwin"* ]] && [ ! -d "$REAL_HOME/.cache/ms-playwright" ] && [ -d "/Applications/MS SSO OpenConnect.app/Contents/Resources/browsers" ]; then
+        export PLAYWRIGHT_BROWSERS_PATH="/Applications/MS SSO OpenConnect.app/Contents/Resources/browsers"
+    else
+        export PLAYWRIGHT_BROWSERS_PATH="$REAL_HOME/.cache/ms-playwright"
+    fi
+fi
 
 # Pass through DBUS for keyring access when running as root
 if [ -n "$SUDO_USER" ]; then

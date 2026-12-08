@@ -8,7 +8,7 @@ REPO_ROOT="$(cd "$FRONTEND_DIR/../.." && pwd)"
 CODEBASE_UI_DIR="$REPO_ROOT/codebase/ui"
 CORE_DIR="$REPO_ROOT/codebase/core"
 PACKAGING_DIR="$FRONTEND_DIR/packaging"
-VERSION="${1:-2.1.0}"
+VERSION="${1:-2.1.7}"
 
 if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
     echo "Usage: $0 [version] [appimage|deb|all]"
@@ -138,6 +138,8 @@ build_deb() {
     mkdir -p "$BUILD_DIR/packaging/linux"
     cp -r "$PACKAGING_DIR/desktop" "$BUILD_DIR/packaging/linux/"
     cp -r "$PACKAGING_DIR/polkit" "$BUILD_DIR/packaging/linux/"
+    cp -r "$PACKAGING_DIR/systemd" "$BUILD_DIR/packaging/linux/"
+    cp -r "$FRONTEND_DIR/daemon" "$BUILD_DIR/packaging/linux/"
     cp "$CODEBASE_UI_DIR/pyproject.toml" "$BUILD_DIR/"
     cp "$CODEBASE_UI_DIR/README.md" "$BUILD_DIR/"
     cp "$PACKAGING_DIR/ms-sso-openconnect-ui" "$BUILD_DIR/packaging/linux/"

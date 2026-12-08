@@ -3,6 +3,10 @@ set -e
 
 case "${1:-}" in
     purge|remove)
+        if [ "$(id -u)" = "0" ] && [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+            systemctl disable --now ms-sso-openconnect-daemon.service >/dev/null 2>&1 || true
+            systemctl daemon-reload >/dev/null 2>&1 || true
+        fi
         # These are generated runtime caches, never user credentials/profiles.
         rm -rf /opt/ms-sso-openconnect-ui/venv /opt/ms-sso-openconnect-ui/browsers
         ;;

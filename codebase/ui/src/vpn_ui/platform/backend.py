@@ -1,303 +1,318 @@
-"""Platform-specific VPN backend implementations.
+"""Unified VPN backend for macOS and Linux.
 
-This module provides the VPNBackend class with platform-specific
-implementations for connecting, disconnecting, and checking VPN status.
-
-- Linux: Uses pkexec and graceful signals for the owned tunnel
-- macOS: Uses daemon IPC for privilege escalation, SIGTERM for graceful disconnect
+Both macOS (LaunchDaemon) and Linux (systemd helper) share the exact same
+bounded JSON-RPC 2.0 helper IPC path for passwordless connections, status
+polling, and clean disconnection. macOS requires the installed helper and fails
+closed if it is unavailable; Linux uses the installed systemd helper whenever it
+is running and falls back cleanly to pkexec when running without systemd.
 """
 
-import subprocess
-import sys
-from typing import Optional
+from __future__ import annotations
 
+import os
+import socket  # noqa: F401  (kept as module attribute for socket test monkeypatching)
+import sys
+from typing import Callable, Optional
+
+from vpn_ui.backend.base import VPNConnectionError
 from vpn_ui.backend.shared import SharedBackendMixin, core_connect_vpn
 
+from core.daemon_client import (
+    CONNECTION_ERRORS,
+    LINUX_DAEMON_SOCKET,
+    MACOS_DAEMON_SOCKET,
+    MAX_DAEMON_MESSAGE,
+    MIN_HELPER_VERSION,
+    RETRYABLE_ERROR_CODES,
+    daemon_disabled,
+    daemon_request as core_daemon_request,
+    parse_version,
+    store_returned_portal_cookie,
+)
 
-if sys.platform == "darwin":
-    # macOS-specific imports and constants
-    DAEMON_SOCKET = "/var/run/ms-sso-openconnect/daemon.sock"
+_IS_MACOS = sys.platform == "darwin"
+DAEMON_SOCKET = MACOS_DAEMON_SOCKET if _IS_MACOS else LINUX_DAEMON_SOCKET
+HELPER_UNAVAILABLE_MESSAGE = (
+    "The macOS VPN helper is unavailable. Install or reinstall the macOS package, "
+    "then try again. Administrator approval is only required during installation."
+    if _IS_MACOS
+    else "The Linux VPN helper is unavailable. Restart ms-sso-openconnect-daemon "
+    "or reinstall the package, then try again."
+)
+HELPER_OUTDATED_MESSAGE = (
+    "The installed macOS VPN helper needs an update. Install the latest macOS "
+    "package, then try again. Administrator approval is only required during installation."
+    if _IS_MACOS
+    else "The installed Linux VPN helper needs an update. Upgrade the package and "
+    "restart ms-sso-openconnect-daemon, then try again."
+)
+HELPER_INVALID_PARAMS_MESSAGE = (
+    "The macOS VPN helper rejected the connection settings. "
+    "Check the server address, protocol and authentication settings."
+    if _IS_MACOS
+    else "The Linux VPN helper rejected the connection settings. "
+    "Check the server address, protocol and authentication settings."
+)
+SAFE_INVALID_PARAM_REASONS = frozenset({
+    "Unsupported connection option",
+    "Invalid VPN address",
+    "Unsupported VPN protocol",
+    "Invalid no_dtls option",
+    "Invalid GlobalProtect authentication interface",
+    "Invalid GlobalProtect cookie group",
+    "VPN authentication returned no cookies",
+    "Invalid cookie name",
+    "Invalid cookie value",
+    "GlobalProtect authentication returned no usable cookie",
+    "AnyConnect authentication returned no usable cookies",
+})
+
+
+def _connection_error(result: dict) -> VPNConnectionError:
+    """Use known diagnostics rather than reflecting possible credentials in output."""
+    code = result.get("error_code")
+    if not isinstance(code, str) or code not in CONNECTION_ERRORS:
+        return VPNConnectionError(
+            "The VPN helper could not establish the connection. Check the connection settings "
+            "and try again.",
+            error_code="connection_failed",
+        )
+    message = CONNECTION_ERRORS[code]
+    exit_status = result.get("exit_status")
+    if code == "openconnect_exit" and type(exit_status) is int:
+        message += f" (exit status {exit_status})"
+    retryable = result.get("retryable") is True and code in RETRYABLE_ERROR_CODES
+    return VPNConnectionError(message, retryable=retryable, error_code=code)
+
+
+class MacOSHelperUnavailable(RuntimeError):
+    """The installed privileged helper could not complete an IPC request."""
+
+
+HelperUnavailableError = MacOSHelperUnavailable
 
 
 class VPNBackend(SharedBackendMixin):
-    """Platform-specific VPN backend.
+    """Shared account handling and unified helper-daemon VPN lifecycle."""
 
-    Inherits shared functionality from SharedBackendMixin and provides
-    platform-specific implementations for:
-    - connect_vpn
-    - disconnect
-    - is_connected
-    """
+    def _socket_path(self) -> str:
+        if _IS_MACOS:
+            return os.environ.get("MS_SSO_DAEMON_SOCKET", DAEMON_SOCKET)
+        return os.environ.get(
+            "MS_SSO_LINUX_DAEMON_SOCKET",
+            os.environ.get("MS_SSO_DAEMON_SOCKET", DAEMON_SOCKET),
+        )
 
-    def __init__(self):
-        """Initialize the backend."""
-        pass
-
-    if sys.platform == "darwin":
-        # =====================================================================
-        # macOS Implementation - Uses daemon IPC
-        # =====================================================================
-
-        def _daemon_request(self, method: str, params: dict = None) -> dict:
-            """Send a request to the VPN daemon.
-
-            Args:
-                method: RPC method name
-                params: Optional parameters
-
-            Returns:
-                Response dict with 'result' or 'error'
-            """
-            import json
-            import socket
-
-            request = {
-                "jsonrpc": "2.0",
-                "method": method,
-                "params": params or {},
-                "id": 1
-            }
-
-            try:
-                sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                sock.settimeout(30)
-                sock.connect(DAEMON_SOCKET)
-                sock.sendall(json.dumps(request).encode() + b"\n")
-                response = sock.recv(65536)
-                sock.close()
-                return json.loads(response.decode())
-            except FileNotFoundError:
-                return {"error": {"code": -1, "message": "Daemon not running"}}
-            except Exception as e:
-                return {"error": {"code": -1, "message": str(e)}}
-
-        def _is_daemon_available(self) -> bool:
-            """Check if the daemon is running and responsive."""
-            try:
-                result = self._daemon_request("ping")
-                return "result" in result and result["result"].get("pong")
-            except Exception:
-                return False
-
-        def _find_openconnect(self) -> Optional[str]:
-            """Find openconnect binary path."""
-            import os
-            for path in ["/opt/homebrew/bin/openconnect", "/usr/local/bin/openconnect", "/usr/bin/openconnect"]:
-                if os.path.exists(path):
-                    return path
-            return None
-
-        def _connect_with_osascript(
-            self,
-            address: str,
-            protocol: str,
-            cookies: dict,
-            no_dtls: bool = False,
-            username: Optional[str] = None,
-        ) -> bool:
-            """Connect to VPN using osascript for admin privileges (macOS fallback).
-
-            This is used when the daemon is not available.
-            """
-            import shlex
-
-            openconnect_bin = self._find_openconnect()
-            if not openconnect_bin:
-                print("[Error] openconnect not found")
-                return False
-
-            # Build command
-            cmd_parts = [openconnect_bin, "--verbose", f"--protocol={protocol}"]
-
-            if no_dtls:
-                cmd_parts.append("--no-dtls")
-
-            if username:
-                cmd_parts.extend(["--user", username])
-
-            # Handle cookies based on protocol
-            cookie_value = None
-            if protocol == "gp":
-                # GlobalProtect
-                if "prelogin-cookie" in cookies:
-                    cookie_value = cookies["prelogin-cookie"]
-                    cmd_parts.extend(["--usergroup", "portal:prelogin-cookie"])
-                elif "portal-userauthcookie" in cookies:
-                    cookie_value = cookies["portal-userauthcookie"]
-                    cmd_parts.extend(["--usergroup", "portal:portal-userauthcookie"])
-                cmd_parts.extend(["--useragent", "PAN GlobalProtect", "--os=linux-64"])
-            else:
-                # AnyConnect/other
-                cookie_value = cookies.get("webvpn") or cookies.get("session_token")
-                if not cookie_value:
-                    # Try to combine all cookies
-                    cookie_value = "; ".join([f"{k}={v}" for k, v in cookies.items()])
-
-            cmd_parts.append(address)
-
-            # Build shell command with cookie on stdin
-            if cookie_value:
-                cmd_parts.append("--cookie-on-stdin")
-                # Escape the command parts for shell
-                cmd_str = " ".join(shlex.quote(p) for p in cmd_parts)
-                # Create script that pipes cookie to openconnect
-                shell_cmd = f"echo {shlex.quote(cookie_value)} | {cmd_str}"
-            else:
-                cmd_str = " ".join(shlex.quote(p) for p in cmd_parts)
-                shell_cmd = cmd_str
-
-            # Escape for AppleScript (backslash-escape quotes and backslashes)
-            shell_cmd_escaped = shell_cmd.replace("\\", "\\\\").replace('"', '\\"')
-
-            # Wrap in osascript for admin privileges
-            script = f'do shell script "{shell_cmd_escaped}" with administrator privileges'
-
-            try:
-                print(f"[Fallback] Connecting via osascript...")
-                print(f"[Fallback] Command: {cmd_str}")
-                result = subprocess.Popen(
-                    ["osascript", "-e", script],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                )
-                # Don't wait - openconnect runs in foreground
-                # Give it a moment to start
-                import time
-                time.sleep(3)
-
-                # Check if it's running
-                if self.is_connected():
-                    return True
-
-                # Check if osascript is still running (user might be entering password)
-                if result.poll() is None:
-                    # Wait a bit more for password dialog
-                    time.sleep(5)
-                    if self.is_connected():
-                        return True
-
-                output = result.stdout.read().decode()[:500] if result.stdout else ""
-                print(f"[Fallback] Failed: {output}")
-                return False
-            except Exception as e:
-                print(f"[Fallback] Error: {e}")
-                return False
-
-        def connect_vpn(
-            self,
-            address: str,
-            protocol: str,
-            cookies: dict,
-            no_dtls: bool = False,
-            username: Optional[str] = None,
-            allow_fallback: bool = False,
-            connection_name: Optional[str] = None,
-            cached_usergroup: Optional[str] = None,
-        ) -> bool:
-            """Connect to VPN via daemon IPC (macOS).
-
-            The daemon runs as root and manages openconnect, eliminating
-            the need for per-connection sudo prompts.
-            """
-            if self._is_daemon_available():
-                # Use daemon for connection
-                result = self._daemon_request("connect", {
-                    "address": address,
-                    "protocol": protocol,
-                    "cookies": cookies,
-                    "no_dtls": no_dtls,
-                    "username": username,
-                    "connection_name": connection_name,
-                    "cached_usergroup": cached_usergroup,
-                })
-                if "result" in result:
-                    return result["result"].get("success", False)
-                # Daemon returned error, fall back to direct connection
-                print(f"[Daemon error] {result.get('error', {}).get('message', 'Unknown')}")
-
-            # Fallback: direct connection with osascript for admin privileges
-            return self._connect_with_osascript(
-                address, protocol, cookies, no_dtls, username
+    def _daemon_request(self, method: str, params: Optional[dict] = None) -> dict:
+        """Exchange one bounded, newline-delimited JSON-RPC message."""
+        try:
+            return core_daemon_request(
+                method,
+                params,
+                socket_path=self._socket_path(),
+                connect_timeout=60 if _IS_MACOS else 75,
             )
+        except (OSError, ValueError, TypeError) as exc:
+            raise MacOSHelperUnavailable(HELPER_UNAVAILABLE_MESSAGE) from exc
 
-        def disconnect(self, force: bool = False) -> bool:
-            """Disconnect from VPN via daemon IPC (macOS).
+    def _daemon_result(self, method: str, params: Optional[dict] = None) -> dict:
+        response = self._daemon_request(method, params)
+        result = response.get("result") if isinstance(response, dict) else None
+        error = response.get("error") if isinstance(response, dict) else None
+        if isinstance(error, dict) and error.get("code") == -32602:
+            raw_reason = error.get("message")
+            message = HELPER_INVALID_PARAMS_MESSAGE
+            if isinstance(raw_reason, str) and raw_reason in SAFE_INVALID_PARAM_REASONS:
+                message = f"{HELPER_INVALID_PARAMS_MESSAGE} ({raw_reason})"
+            raise VPNConnectionError(
+                message,
+                error_code="invalid_params",
+            )
+        if (
+            not isinstance(response, dict)
+            or "error" in response
+            or not isinstance(result, dict)
+            or "error" in result
+        ):
+            raise MacOSHelperUnavailable(HELPER_UNAVAILABLE_MESSAGE)
+        return result
 
-            Always uses SIGTERM for graceful shutdown to restore network.
-            This prevents DNS lockout issues on macOS.
+    def ensure_helper_available(self) -> None:
+        """Fail before sign-in if the installed helper is unavailable or outdated."""
+        result = self._daemon_result("ping")
+        if result.get("pong") is not True:
+            raise MacOSHelperUnavailable(HELPER_UNAVAILABLE_MESSAGE)
+        version = parse_version(result.get("version"))
+        if version is None or version < MIN_HELPER_VERSION:
+            raise MacOSHelperUnavailable(HELPER_OUTDATED_MESSAGE)
 
-            Args:
-                force: If True, also terminates the session. On macOS, the
-                       signal is always SIGTERM (graceful) regardless.
-            """
-            if self._is_daemon_available():
-                result = self._daemon_request("disconnect", {"force": force})
-                if "result" in result:
-                    success = result["result"].get("success", False)
-                    if success and force:
-                        self.clear_stored_cookies()
-                    return success
+    def uses_helper_daemon(self) -> bool:
+        """Return True when VPN operations should use the privileged helper daemon."""
+        if _IS_MACOS:
+            # Respect tests that patch sys.platform='linux' against a macOS backend.
+            return sys.platform == "darwin"
+        if daemon_disabled():
+            return False
+        if not os.path.exists(self._socket_path()):
+            return False
+        try:
+            result = self._daemon_result("ping")
+        except (MacOSHelperUnavailable, VPNConnectionError):
+            return False
+        version = parse_version(result.get("version"))
+        return result.get("pong") is True and version is not None and version >= MIN_HELPER_VERSION
 
-            # Fallback: use osascript for admin privileges
-            # IMPORTANT: Always use SIGTERM on macOS for graceful shutdown
-            try:
-                script = 'do shell script "pkill -TERM -x openconnect" with administrator privileges'
-                result = subprocess.run(
-                    ["osascript", "-e", script],
-                    capture_output=True,
-                    timeout=60
-                )
-                if result.returncode == 0:
-                    if force:
-                        self.clear_stored_cookies()
-                    return True
+    def _connect_via_helper(
+        self,
+        address: str,
+        protocol: str,
+        cookies: dict,
+        no_dtls: bool = False,
+        username: Optional[str] = None,
+        connection_name: Optional[str] = None,
+        cached_usergroup: Optional[str] = None,
+        gp_auth_interface: str = "portal",
+        gp_os_version: Optional[str] = None,
+        cancel_callback: Optional[Callable[[], bool]] = None,
+        verify_helper: bool = True,
+    ) -> bool:
+        """Connect through the installed helper without requesting interactive admin access."""
+        cancelled = cancel_callback or (lambda: False)
+        if cancelled():
+            raise _connection_error({"error_code": "connection_cancelled"})
+        if verify_helper:
+            self.ensure_helper_available()
+        if cancelled():
+            raise _connection_error({"error_code": "connection_cancelled"})
+        result = self._daemon_result("connect", {
+            "address": address,
+            "protocol": protocol,
+            "cookies": cookies,
+            "no_dtls": no_dtls,
+            "username": username,
+            "connection_name": connection_name,
+            "cached_usergroup": cached_usergroup,
+            "gp_auth_interface": gp_auth_interface,
+            "gp_os_version": gp_os_version,
+        })
+        if not isinstance(result.get("success"), bool):
+            raise MacOSHelperUnavailable(HELPER_UNAVAILABLE_MESSAGE)
+        if not result["success"]:
+            raise _connection_error(result)
+        store_returned_portal_cookie(
+            result,
+            protocol=protocol,
+            gp_auth_interface=gp_auth_interface,
+            connection_name=connection_name,
+            cookies=cookies,
+            username=username,
+            store_cookies_fn=self.store_cookies,
+        )
+        if cancelled():
+            # Disconnect may have arrived before this request reached the
+            # helper. Clean up only after it accepted our connection; a
+            # rejected request must never disconnect another session.
+            self._disconnect_via_helper()
+            raise _connection_error({"error_code": "connection_cancelled"})
+        return result["success"]
 
-                # Try killall as alternative
-                script = 'do shell script "killall -TERM openconnect" with administrator privileges'
-                result = subprocess.run(
-                    ["osascript", "-e", script],
-                    capture_output=True,
-                    timeout=60
-                )
-                return result.returncode == 0
-            except Exception:
-                return False
+    def _disconnect_via_helper(self, force: bool = False) -> bool:
+        """Ask the helper to gracefully stop only its own VPN process."""
+        result = self._daemon_result("disconnect", {"force": force})
+        if not isinstance(result.get("success"), bool):
+            raise MacOSHelperUnavailable(HELPER_UNAVAILABLE_MESSAGE)
+        if not result["success"]:
+            raise _connection_error(result)
+        if result["success"]:
+            # Stopping OpenConnect logs the VPN session off at the gateway;
+            # clear invalidated cached cookies so the next connect re-authenticates cleanly.
+            if force:
+                self.clear_stored_cookies()
+            else:
+                active = self.get_active_connection()
+                if active:
+                    self.clear_stored_cookies(active)
+        return result["success"]
 
-        def is_connected(self) -> bool:
-            """Check if VPN is connected (macOS)."""
-            if self._is_daemon_available():
-                result = self._daemon_request("status")
-                if "result" in result:
-                    return result["result"].get("connected", False)
+    def _is_connected_via_helper(self, require_helper: bool = False) -> bool:
+        """Poll quietly for the tray, or fail an active session on helper loss."""
+        try:
+            result = self._daemon_result("status")
+            if not isinstance(result.get("connected"), bool):
+                raise MacOSHelperUnavailable(HELPER_UNAVAILABLE_MESSAGE)
+            return result["connected"]
+        except (MacOSHelperUnavailable, VPNConnectionError):
+            if require_helper:
+                raise
+            return False
 
-            # Fallback: check process directly
-            try:
-                result = subprocess.run(
-                    ["pgrep", "-x", "openconnect"],
-                    capture_output=True,
-                    text=True
-                )
-                return result.returncode == 0
-            except Exception:
-                return False
-
-    else:
-        def connect_vpn(
-            self, address: str, protocol: str, cookies: dict, no_dtls: bool = False,
-            username: Optional[str] = None, allow_fallback: bool = False,
-            connection_name: Optional[str] = None, cached_usergroup: Optional[str] = None,
+    def connect_vpn(
+        self,
+        address: str,
+        protocol: str,
+        cookies: dict,
+        no_dtls: bool = False,
+        username: Optional[str] = None,
+        allow_fallback: bool = False,
+        connection_name: Optional[str] = None,
+        cached_usergroup: Optional[str] = None,
+        gp_auth_interface: str = "portal",
+        gp_os_version: Optional[str] = None,
+        cancel_callback: Optional[Callable[[], bool]] = None,
+        require_helper: bool = False,
+        **options,
+    ) -> bool:
+        if _IS_MACOS or require_helper or self.uses_helper_daemon():
+            return self._connect_via_helper(
+                address=address,
+                protocol=protocol,
+                cookies=cookies,
+                no_dtls=no_dtls,
+                username=username,
+                connection_name=connection_name,
+                cached_usergroup=cached_usergroup,
+                gp_auth_interface=gp_auth_interface,
+                gp_os_version=gp_os_version,
+                cancel_callback=cancel_callback,
+                verify_helper=_IS_MACOS or require_helper,
+            )
+        return core_connect_vpn(
+            address,
+            protocol,
+            cookies,
+            no_dtls,
+            username,
+            allow_fallback,
+            connection_name,
+            cached_usergroup,
+            use_pkexec=True,
+            gp_auth_interface=gp_auth_interface,
+            gp_os_version=gp_os_version,
+            cancel_callback=cancel_callback,
             **options,
-        ) -> bool:
-            return core_connect_vpn(
-                address, protocol, cookies, no_dtls, username,
-                allow_fallback, connection_name, cached_usergroup,
-                use_pkexec=True, **options,
-            )
+        )
 
-        def disconnect(self, force: bool = False) -> bool:
-            from core.connect import disconnect
-            return disconnect(force=force, use_pkexec=True)
+    def disconnect(self, force: bool = False) -> bool:
+        if _IS_MACOS or self.uses_helper_daemon():
+            return self._disconnect_via_helper(force=force)
+        from core.connect import disconnect
+        return disconnect(force=force, use_pkexec=True)
 
-        def is_connected(self) -> bool:
-            from core.connect import is_connected
-            return is_connected()
+    def cleanup_stale_route(self, address: str) -> int:
+        """Ask the privileged helper to prune an orphaned off-subnet host route."""
+        if not (_IS_MACOS or self.uses_helper_daemon()):
+            return 0
+        try:
+            result = self._daemon_result("cleanup_stale_route", {"address": address})
+            removed = result.get("removed", 0)
+            return removed if isinstance(removed, int) else 0
+        except (MacOSHelperUnavailable, VPNConnectionError):
+            return 0
+
+    def is_connected(self, require_helper: bool = False) -> bool:
+        if _IS_MACOS or require_helper:
+            return self._is_connected_via_helper(require_helper=require_helper)
+        if self.uses_helper_daemon():
+            return self._is_connected_via_helper(require_helper=False)
+        from core.connect import is_connected
+        return is_connected()

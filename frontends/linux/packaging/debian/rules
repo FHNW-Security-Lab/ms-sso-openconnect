@@ -9,5 +9,7 @@ override_dh_auto_install:
 	install -Dm644 packaging/linux/desktop/ms-sso-openconnect-ui.desktop debian/ms-sso-openconnect-ui/usr/share/applications/ms-sso-openconnect-ui.desktop
 	install -Dm644 src/vpn_ui/resources/icons/app-icon.svg debian/ms-sso-openconnect-ui/usr/share/icons/hicolor/scalable/apps/ms-sso-openconnect-ui.svg
 	install -Dm644 packaging/linux/polkit/org.openconnect.policy debian/ms-sso-openconnect-ui/usr/share/polkit-1/actions/org.openconnect.policy
+	install -Dm644 packaging/linux/systemd/ms-sso-openconnect-daemon.service debian/ms-sso-openconnect-ui/lib/systemd/system/ms-sso-openconnect-daemon.service
 	install -Dm755 packaging/linux/ms-sso-openconnect-ui debian/ms-sso-openconnect-ui/usr/bin/ms-sso-openconnect-ui
+	install -Dm755 packaging/linux/daemon/vpn_daemon.py debian/ms-sso-openconnect-ui/usr/libexec/ms-sso-openconnect-daemon
 	install -Dm755 core/gp_hipreport.py debian/ms-sso-openconnect-ui/usr/libexec/ms-sso-openconnect-gp-hipreport

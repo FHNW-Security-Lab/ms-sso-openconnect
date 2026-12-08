@@ -1,34 +1,64 @@
 #!/usr/bin/env python3
-"""VPN Daemon - runs as root via LaunchDaemon.
+"""Installed macOS VPN helper; only installation needs administrator approval.
 
-This daemon manages openconnect connections on macOS. It:
-- Listens on a Unix socket for commands from the UI
-- Starts openconnect with the provided credentials
-- Gracefully stops openconnect with SIGTERM (restores network)
-- Reports connection status
-
-The daemon runs as root, so individual VPN connections don't require
-sudo prompts - only the initial pkg installation requires admin.
-
-Usage (development):
-    sudo python3 vpn_daemon.py
+Uses the shared stdlib-only JSON-RPC daemon engine (`codebase/core/daemon_server.py`)
+with a thin macOS adapter for LaunchDaemon network policy verification and
+Apple HIP reporting. Has no dependency on UI or Playwright Python modules.
 """
 
+from __future__ import annotations
+
+import argparse
 import asyncio
-import json
+import html
 import os
-import signal
+from pathlib import Path
+import re
+import socket
 import subprocess
 import sys
-from pathlib import Path
 from typing import Optional
 
-# Constants (defined here to allow standalone execution)
-DAEMON_VERSION = "1.0.0"
+import network_policy
+
+
+def _ensure_daemon_server_path() -> None:
+    try:
+        import daemon_server  # noqa: F401
+        return
+    except ImportError:
+        pass
+    resolved = Path(__file__).resolve()
+    candidates = [resolved.parent]
+    if len(resolved.parents) > 3:
+        candidates.append(resolved.parents[3] / "codebase" / "core")
+    for candidate in candidates:
+        if (candidate / "daemon_server.py").is_file():
+            path_str = str(candidate)
+            if path_str not in sys.path:
+                # Append (never insert at 0) to keep callers' sys.path[0] intact.
+                sys.path.append(path_str)
+            return
+
+
+_ensure_daemon_server_path()
+
+import daemon_server  # noqa: E402
+from daemon_server import (  # noqa: E402
+    BaseVPNDaemon,
+    DAEMON_VERSION,
+    MAX_MESSAGE_BYTES,
+    RPCError,
+    _text,
+    build_cookie_input as _cookie_input,
+    validate_connect_params as _validate_connect,
+)
+
 SOCKET_PATH = "/var/run/ms-sso-openconnect/daemon.sock"
 PID_FILE = "/var/run/ms-sso-openconnect/daemon.pid"
-
-# Search paths for openconnect binary
+CONNECT_TIMEOUT = 45
+HIP_WRAPPER_PATH = "/Library/PrivilegedHelperTools/ms-sso-openconnect/ms-sso-hip-report"
+NETWORK_WRAPPER_PATH = "/Library/PrivilegedHelperTools/ms-sso-openconnect/ms-sso-vpnc-script"
 OPENCONNECT_PATHS = [
     "/opt/homebrew/bin/openconnect",
     "/usr/local/bin/openconnect",
@@ -37,351 +67,274 @@ OPENCONNECT_PATHS = [
 
 
 def find_openconnect() -> Optional[str]:
-    """Find the openconnect binary."""
     for path in OPENCONNECT_PATHS:
-        if os.path.exists(path):
+        if os.path.isfile(path) and os.access(path, os.X_OK):
             return path
     return None
 
 
-# Try to import from protocol module, but make it optional for standalone use
-try:
-    from ui.macos.daemon.protocol import Request, Response, ErrorCode, Method
-    USE_PROTOCOL_MODULE = True
-except ImportError:
-    USE_PROTOCOL_MODULE = False
+def find_base_hipreport() -> Optional[str]:
+    for path in (
+        "/opt/homebrew/opt/openconnect/libexec/openconnect/hipreport.sh",
+        "/usr/local/opt/openconnect/libexec/openconnect/hipreport.sh",
+        "/usr/local/libexec/openconnect/hipreport.sh",
+        "/usr/local/lib/openconnect/hipreport.sh",
+    ):
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return None
 
 
-class VPNDaemon:
-    """VPN daemon that manages openconnect connections."""
+def run_hip_report(arguments) -> int:
+    """Adapt OpenConnect's native Mac HIP report to the selected OS version."""
+    base = find_base_hipreport()
+    if not base:
+        print("OpenConnect HIP report support is unavailable", file=sys.stderr)
+        return 127
+    try:
+        result = subprocess.run(
+            [base, *arguments],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        print("OpenConnect HIP report generation failed", file=sys.stderr)
+        return 1
+    if result.returncode:
+        print("OpenConnect HIP report generation failed", file=sys.stderr)
+        return result.returncode
+    output = result.stdout
+    version = (os.environ.get("MS_SSO_GP_OS_VERSION") or "").strip()
+    if version and version.lower() != "auto":
+        output = re.sub(
+            r"<os>.*?</os>",
+            lambda _: f"<os>{html.escape(version)}</os>",
+            output,
+            count=1,
+            flags=re.DOTALL,
+        )
+    output = re.sub(
+        r"<os-vendor>.*?</os-vendor>",
+        "<os-vendor>Apple</os-vendor>",
+        output,
+        count=1,
+        flags=re.DOTALL,
+    )
+    sys.stdout.write(output)
+    return 0
 
-    def __init__(self):
-        self._openconnect_proc: Optional[subprocess.Popen] = None
-        self._current_connection: Optional[str] = None
-        self._server: Optional[asyncio.Server] = None
-        self._running = True
 
-    async def handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
-        """Handle a client connection."""
-        try:
-            data = await asyncio.wait_for(reader.readline(), timeout=30)
-            if not data:
-                return
+class VPNDaemon(BaseVPNDaemon):
+    """macOS privileged VPN helper with network_policy routing/DNS verification."""
 
-            request_str = data.decode().strip()
-            try:
-                request = json.loads(request_str)
-            except json.JSONDecodeError:
-                response = {"jsonrpc": "2.0", "error": {"code": -32700, "message": "Parse error"}, "id": 0}
-                writer.write(json.dumps(response).encode() + b"\n")
-                await writer.drain()
-                return
+    SOCKET_PATH = SOCKET_PATH
+    PID_FILE = PID_FILE
+    CONNECT_TIMEOUT = CONNECT_TIMEOUT
+    DISCONNECT_TIMEOUT = 10
+    POLL_INTERVAL = 0.1
+    STARTUP_LABEL = "macOS VPN helper"
 
-            method = request.get("method", "")
-            params = request.get("params", {})
-            req_id = request.get("id", 0)
+    def __init__(self) -> None:
+        super().__init__()
+        self._network_session: Optional[str] = None
 
-            # Dispatch to handler
-            result = await self._dispatch(method, params)
-            response = {"jsonrpc": "2.0", "result": result, "id": req_id}
-            writer.write(json.dumps(response).encode() + b"\n")
-            await writer.drain()
+    def _find_openconnect(self) -> Optional[str]:
+        return find_openconnect()
 
-        except asyncio.TimeoutError:
-            pass
-        except Exception as e:
-            print(f"[Daemon] Error handling client: {e}", file=sys.stderr)
-        finally:
-            writer.close()
-            await writer.wait_closed()
+    def _connect_timeout(self) -> float:
+        return CONNECT_TIMEOUT
 
-    async def _dispatch(self, method: str, params: dict) -> dict:
-        """Dispatch a request to the appropriate handler."""
-        handlers = {
-            "ping": self._handle_ping,
-            "connect": self._handle_connect,
-            "disconnect": self._handle_disconnect,
-            "status": self._handle_status,
+    @staticmethod
+    def _network_error(code: str) -> dict:
+        return {
+            "success": False,
+            # Transient route/gateway setup errors during sleep/wake or Wi-Fi roaming
+            # are safe to retry once the child has been stopped and cleaned up;
+            # failed cleanup remains non-retryable until network state is restored.
+            "retryable": code == "network_setup_failed",
+            "error_code": code,
+            "message": "VPN network settings could not be safely applied or restored; reconnect or reinstall the macOS package",
         }
 
-        handler = handlers.get(method)
-        if not handler:
-            return {"error": f"Unknown method: {method}"}
-
-        try:
-            return await handler(params)
-        except Exception as e:
-            return {"error": str(e)}
-
-    async def _handle_ping(self, params: dict) -> dict:
-        """Handle ping request."""
-        return {"pong": True, "version": DAEMON_VERSION}
-
-    async def _handle_connect(self, params: dict) -> dict:
-        """Handle connect request."""
-        # Check if already connected
-        if self._openconnect_proc and self._openconnect_proc.poll() is None:
-            return {"success": False, "message": "Already connected"}
-
-        # Build openconnect command
-        address = params.get("address")
-        protocol = params.get("protocol", "anyconnect")
-        cookies = params.get("cookies", {})
-        no_dtls = params.get("no_dtls", False)
-        username = params.get("username")
-        cached_usergroup = params.get("cached_usergroup")
-
-        if not address:
-            return {"success": False, "message": "Address is required"}
-
-        # Find openconnect binary
-        openconnect_bin = find_openconnect()
-        if not openconnect_bin:
-            return {"success": False, "message": "openconnect not found in standard paths"}
-
-        cmd = [openconnect_bin]
-
-        # Add protocol
-        if protocol == "gp":
-            cmd.extend(["--protocol=gp"])
-        else:
-            cmd.extend(["--protocol=anyconnect"])
-
-        # Add username if provided
-        if username:
-            cmd.extend(["--user", username])
-
-        # Add no-dtls if requested
-        if no_dtls:
-            cmd.append("--no-dtls")
-
-        # Note: --dpd is not supported in all openconnect versions
-
-        # Handle cookies based on protocol
-        cookie_value = None
-        if protocol == "gp":
-            # GlobalProtect uses different cookie handling
-            if "portal-userauthcookie" in cookies:
-                cookie_value = cookies["portal-userauthcookie"]
-                cmd.extend(["--usergroup", "portal:portal-userauthcookie"])
-            elif "portal_userauthcookie" in cookies:
-                cookie_value = cookies["portal_userauthcookie"]
-                cmd.extend(["--usergroup", "portal:portal-userauthcookie"])
-            elif "prelogin-cookie" in cookies:
-                cmd.extend(["--usergroup", f"portal:{cached_usergroup or 'prelogin-cookie'}"])
-                cookie_value = cookies["prelogin-cookie"]
-        else:
-            # AnyConnect - check various cookie names
-            # webvpn is the standard AnyConnect cookie
-            # SVPNCOOKIE is used by some servers
-            for key in ["webvpn", "SVPNCOOKIE", "session_token"]:
-                if key in cookies:
-                    cookie_value = cookies[key]
-                    print(f"[Daemon] Using cookie key: {key}", file=sys.stderr)
-                    break
-
-            # If no specific cookie found, try combining all cookies
-            if not cookie_value and cookies:
-                cookie_value = "; ".join([f"{k}={v}" for k, v in cookies.items()])
-                print(f"[Daemon] Using combined cookies", file=sys.stderr)
-
-        # Add server address
-        cmd.append(address)
-
-        # Start openconnect
-        try:
-            # Log the command for debugging
-            print(f"[Daemon] Running: {' '.join(cmd)}", file=sys.stderr)
-            print(f"[Daemon] Cookies received: {list(cookies.keys())}", file=sys.stderr)
-            print(f"[Daemon] Cookie available: {bool(cookie_value)}", file=sys.stderr)
-            if cookie_value:
-                print(f"[Daemon] Cookie length: {len(cookie_value)}", file=sys.stderr)
-                print(f"[Daemon] Cookie preview: {cookie_value[:50]}...", file=sys.stderr)
-
-            if cookie_value and protocol != "gp":
-                # AnyConnect: pass cookie via stdin
-                full_cmd = cmd + ["--cookie-on-stdin"]
-                print(f"[Daemon] Full command: {' '.join(full_cmd)}", file=sys.stderr)
-                self._openconnect_proc = subprocess.Popen(
-                    full_cmd,
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                )
-                self._openconnect_proc.stdin.write((cookie_value + "\n").encode())
-                self._openconnect_proc.stdin.close()
-            elif cookie_value and protocol == "gp":
-                # GlobalProtect: pass cookie via stdin with --passwd-on-stdin
-                full_cmd = cmd + ["--passwd-on-stdin"]
-                print(f"[Daemon] Full command (GP): {' '.join(full_cmd)}", file=sys.stderr)
-                self._openconnect_proc = subprocess.Popen(
-                    full_cmd,
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                )
-                self._openconnect_proc.stdin.write((cookie_value + "\n").encode())
-                self._openconnect_proc.stdin.close()
-            else:
-                self._openconnect_proc = subprocess.Popen(
-                    cmd,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                )
-
-            # Wait briefly to check for immediate failure
-            await asyncio.sleep(2)
-
-            if self._openconnect_proc.poll() is not None:
-                # Process exited immediately - read output for error
-                output = self._openconnect_proc.stdout.read().decode()
-                print(f"[Daemon] openconnect output: {output}", file=sys.stderr)
-                return {"success": False, "message": f"Connection failed: {output[:500]}"}
-
-            self._current_connection = params.get("connection_name", address)
-            return {"success": True, "message": "Connected"}
-
-        except Exception as e:
-            return {"success": False, "message": str(e)}
-
-    async def _handle_disconnect(self, params: dict) -> dict:
-        """Handle disconnect request.
-
-        IMPORTANT: Always uses SIGTERM for graceful shutdown.
-        This allows openconnect to restore DNS and network settings,
-        preventing the "network lockout" issue on macOS.
-        """
-        if not self._openconnect_proc:
-            return {"success": False, "message": "Not connected"}
-
-        if self._openconnect_proc.poll() is not None:
-            # Already exited
-            self._openconnect_proc = None
-            self._current_connection = None
-            return {"success": True, "message": "Already disconnected"}
-
-        try:
-            # ALWAYS use SIGTERM for graceful shutdown on macOS
-            # This allows openconnect to clean up network settings
-            self._openconnect_proc.send_signal(signal.SIGTERM)
-
-            # Wait for graceful shutdown (up to 10 seconds)
-            try:
-                self._openconnect_proc.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                # Force kill if it doesn't respond
-                print("[Daemon] Graceful shutdown timed out, force killing", file=sys.stderr)
-                self._openconnect_proc.kill()
-                self._openconnect_proc.wait()
-
-            self._openconnect_proc = None
-            self._current_connection = None
-            return {"success": True, "message": "Disconnected"}
-
-        except Exception as e:
-            return {"success": False, "message": str(e)}
-
-    async def _handle_status(self, params: dict) -> dict:
-        """Handle status request."""
-        if self._openconnect_proc and self._openconnect_proc.poll() is None:
+    def _configure_platform_command(
+        self,
+        cmd: list[str],
+        env: dict[str, str],
+        protocol: str,
+        params: dict,
+        connect_ctx: dict,
+    ) -> Optional[dict]:
+        if not os.access(NETWORK_WRAPPER_PATH, os.X_OK):
             return {
-                "connected": True,
-                "connection_name": self._current_connection,
-                "pid": self._openconnect_proc.pid
+                "success": False,
+                "retryable": False,
+                "error_code": "network_support_missing",
+                "message": "VPN network support is unavailable; reinstall the macOS package",
             }
-        return {"connected": False, "connection_name": None, "pid": None}
+        cmd.append("--script=" + NETWORK_WRAPPER_PATH)
+        if protocol == "gp":
+            username = params["cookies"].get("saml-username") or params.get("username")
+            connect_ctx["gp_username"] = username
+            cmd.extend(["--useragent=PAN GlobalProtect", "--os=mac-intel"])
+            if not find_base_hipreport() or not os.access(HIP_WRAPPER_PATH, os.X_OK):
+                return {
+                    "success": False,
+                    "retryable": False,
+                    "error_code": "hip_support_missing",
+                    "message": "OpenConnect HIP report support is unavailable; reinstall OpenConnect",
+                }
+            cmd.append("--csd-wrapper=" + HIP_WRAPPER_PATH)
+            if username:
+                cmd.append("--user=" + username)
+            env["MS_SSO_GP_OS_VERSION"] = params.get("gp_os_version") or "auto"
+        return None
 
-    def _signal_handler(self, signum, frame):
-        """Handle termination signals."""
-        print(f"[Daemon] Signal {signum}, shutting down...", file=sys.stderr)
-        self._running = False
-
-        # Gracefully disconnect if connected
-        if self._openconnect_proc and self._openconnect_proc.poll() is None:
-            print("[Daemon] Disconnecting VPN...", file=sys.stderr)
-            self._openconnect_proc.send_signal(signal.SIGTERM)
+    async def _cleanup_network(self) -> bool:
+        if self._network_session:
             try:
-                self._openconnect_proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                self._openconnect_proc.kill()
+                await asyncio.to_thread(network_policy.cleanup_session, self._network_session)
+            except network_policy.NetworkPolicyError:
+                return False
+            self._network_session = None
+        return True
 
-        # Force exit to avoid stuck state with asyncio
-        sys.exit(0)
-
-    async def run(self):
-        """Run the daemon."""
-        # Setup signal handlers
-        signal.signal(signal.SIGTERM, self._signal_handler)
-        signal.signal(signal.SIGINT, self._signal_handler)
-
-        # Create socket directory
-        socket_dir = Path(SOCKET_PATH).parent
-        socket_dir.mkdir(parents=True, exist_ok=True)
-
-        # Remove stale socket
-        socket_path = Path(SOCKET_PATH)
-        if socket_path.exists():
-            socket_path.unlink()
-
-        # Write PID file
-        Path(PID_FILE).write_text(str(os.getpid()))
-
-        # Start server
-        self._server = await asyncio.start_unix_server(
-            self.handle_client,
-            path=SOCKET_PATH
-        )
-
-        # Set socket permissions (allow all users to connect)
-        os.chmod(SOCKET_PATH, 0o666)
-
-        openconnect_bin = find_openconnect()
-        print(f"[Daemon] VPN daemon v{DAEMON_VERSION} started")
-        print(f"[Daemon] Listening on {SOCKET_PATH}")
-        print(f"[Daemon] openconnect binary: {openconnect_bin or 'NOT FOUND'}")
-
+    async def _before_spawn(self, env: dict[str, str], connect_ctx: dict) -> Optional[dict]:
+        if not await self._cleanup_network():
+            return self._network_error("network_cleanup_failed")
         try:
-            while self._running:
-                await asyncio.sleep(1)
+            self._network_session = await asyncio.to_thread(network_policy.new_session)
+        except network_policy.NetworkPolicyError:
+            return self._network_error("network_setup_failed")
+        env["MS_SSO_NETWORK_SESSION"] = self._network_session
+        return None
 
-                # Check if openconnect died unexpectedly
-                if self._openconnect_proc and self._openconnect_proc.poll() is not None:
-                    exit_code = self._openconnect_proc.returncode
-                    output = ""
-                    try:
-                        output = self._openconnect_proc.stdout.read().decode()[:1000]
-                    except:
-                        pass
-                    print(f"[Daemon] openconnect process exited with code {exit_code}", file=sys.stderr)
-                    if output:
-                        print(f"[Daemon] Output: {output}", file=sys.stderr)
-                    self._openconnect_proc = None
-                    self._current_connection = None
-        finally:
-            self._server.close()
-            await self._server.wait_closed()
+    async def _on_spawn_failed(self) -> None:
+        await self._cleanup_network()
 
-            # Cleanup
-            if socket_path.exists():
-                socket_path.unlink()
-            pid_path = Path(PID_FILE)
-            if pid_path.exists():
-                pid_path.unlink()
+    async def _after_spawn(
+        self,
+        process: subprocess.Popen,
+        protocol: str,
+        connect_ctx: dict,
+        output_thread,
+        output_hints: set[str],
+    ) -> Optional[dict]:
+        try:
+            await asyncio.to_thread(network_policy.bind_session, self._network_session, process.pid)
+        except network_policy.NetworkPolicyError:
+            code = process.poll()
+            await self._stop_owned_process()
+            if code is not None:
+                output_thread.join(timeout=0.5)
+                hint_text = ",".join(sorted(output_hints)) or "none"
+                print(
+                    f"[Daemon] OpenConnect exited during bind "
+                    f"(protocol={protocol}, status={code}, hints={hint_text})",
+                    flush=True,
+                )
+                return {
+                    "success": False,
+                    "retryable": True,
+                    "error_code": "openconnect_exit",
+                    "message": "OpenConnect exited before the VPN tunnel was ready",
+                    "exit_status": code,
+                }
+            print(f"[Daemon] Failed to bind network session (protocol={protocol})", flush=True)
+            return self._network_error("network_setup_failed")
+        return None
 
-            print("[Daemon] Shutdown complete")
+    async def _poll_readiness(self, ready, connect_ctx: dict) -> tuple[bool, Optional[dict]]:
+        token = self._network_session
+        protected = False
+        try:
+            # Policy inspection may wait for the script. Never prevent
+            # Disconnect from signaling the child while these reads run.
+            failed = await asyncio.to_thread(network_policy.session_failure, token)
+            if ready.is_set() and not failed:
+                protected = await asyncio.to_thread(network_policy.session_ready, token)
+        except network_policy.NetworkPolicyError:
+            failed = True
+        if failed:
+            return False, self._network_error("network_setup_failed")
+        # OpenConnect prints Configured before its script and ignores script
+        # failures. Wait for the verified ACK too.
+        return protected, None
+
+    def _build_connect_success(self, connect_ctx: dict, captured_portal: dict) -> dict:
+        result = {"success": True, "message": "Connected"}
+        if captured_portal.get("cookie"):
+            result["portal_userauthcookie"] = captured_portal["cookie"]
+            if connect_ctx.get("gp_username"):
+                result["saml_username"] = connect_ctx["gp_username"]
+        return result
+
+    def _on_connect_timeout(self, ready, protocol: str, output_hints: set[str]) -> dict:
+        if ready.is_set():
+            print(f"[Daemon] Network policy verification timed out (protocol={protocol})", flush=True)
+            return self._network_error("network_setup_failed")
+        return super()._on_connect_timeout(ready, protocol, output_hints)
+
+    async def _watch_tick_failed(self, process: subprocess.Popen) -> bool:
+        token = self._network_session
+        try:
+            return bool(await asyncio.to_thread(network_policy.session_failure, token))
+        except network_policy.NetworkPolicyError:
+            return True
+
+    async def _on_process_exited(self) -> None:
+        self._clear_owned_state()
+        await self._cleanup_network()
+
+    async def _cleanup_after_stop(self) -> Optional[dict]:
+        if not await self._cleanup_network():
+            return self._network_error("network_cleanup_failed")
+        return None
+
+    async def _cleanup_stale_state(self) -> None:
+        await asyncio.to_thread(network_policy.cleanup_stale_sessions)
+
+    async def _cleanup_stale_route(self, hostname: str) -> int:
+        try:
+            infos = await asyncio.to_thread(socket.getaddrinfo, hostname, None)
+        except OSError:
+            return 0
+        addresses = sorted({info[4][0] for info in infos if info and info[4]})
+        removed = 0
+        for address in addresses:
+            try:
+                if await asyncio.to_thread(network_policy.prune_orphaned_host_route, address):
+                    removed += 1
+            except network_policy.NetworkPolicyError:
+                pass
+        if removed:
+            print(f"[Daemon] Pruned {removed} orphaned VPN host route(s)", flush=True)
+        return removed
 
 
-def main():
-    """Main entry point."""
-    # Check if running as root
+def check_helper(path: str = SOCKET_PATH) -> bool:
+    """Nonprivileged installer/startup health check; never starts a server."""
+    return daemon_server.check_helper(path, expected_version=DAEMON_VERSION)
+
+
+def main() -> int:
+    if sys.argv[1:2] == ["--hip-report"]:
+        return run_hip_report(sys.argv[2:])
+    if sys.argv[1:] == ["--network-script"]:
+        return network_policy.run_network_script()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check", action="store_true", help="Check the installed helper without elevation")
+    parser.add_argument("--version", action="version", version=DAEMON_VERSION)
+    args = parser.parse_args()
+    if args.check:
+        return 0 if check_helper() else 1
     if os.geteuid() != 0:
-        print("Error: This daemon must run as root", file=sys.stderr)
-        sys.exit(1)
-
-    daemon = VPNDaemon()
-    asyncio.run(daemon.run())
+        print("Error: Install the macOS package to start the VPN helper", file=sys.stderr)
+        return 1
+    asyncio.run(VPNDaemon().run())
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import sys
 import subprocess
@@ -21,7 +22,54 @@ import uuid
 from typing import Callable, Optional
 
 from .cookies import clear_cookies, store_cookies
+from .daemon_client import (
+    LINUX_DAEMON_SOCKET,
+    MAX_DAEMON_MESSAGE,
+    PERMANENT_DAEMON_ERRORS,
+    connect_via_daemon,
+    daemon_active_connection_name,
+    daemon_available,
+    daemon_disabled as _linux_daemon_disabled,
+    daemon_disconnect,
+    daemon_is_connected,
+    daemon_request,
+    default_socket_path,
+)
 from .platform_info import get_gp_hip_report_wrapper, get_gp_os_version, get_openconnect_binary
+
+
+def _linux_daemon_socket() -> str:
+    return default_socket_path("linux")
+
+
+def _linux_daemon_request(method: str, params: Optional[dict] = None) -> dict:
+    return daemon_request(
+        method,
+        params,
+        socket_path=_linux_daemon_socket(),
+        connect_timeout=75,
+    )
+
+
+def _linux_daemon_available() -> bool:
+    if not sys.platform.startswith("linux") or os.geteuid() == 0:
+        return False
+    return daemon_available(
+        request_fn=_linux_daemon_request,
+        socket_path=_linux_daemon_socket(),
+        require_socket_exists=True,
+    )
+
+
+def _resolve_linux_openconnect_binary(protocol: str) -> str:
+    binary = get_openconnect_binary(protocol)
+    if binary != "openconnect":
+        return binary
+    # Prefer /usr/sbin/openconnect so pkexec matches org.openconnect.policy.
+    for candidate in ("/usr/sbin/openconnect", "/usr/bin/openconnect"):
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return shutil.which("openconnect") or binary
 
 
 def _state_dir() -> Path:
@@ -77,11 +125,23 @@ def _tunnel_ready(interface: str) -> bool:
 
 
 def is_connected() -> bool:
+    if sys.platform == "darwin":
+        from ._connect_macos import is_connected as mac_is_connected
+        return mac_is_connected()
+    if _linux_daemon_available() and daemon_is_connected(request_fn=_linux_daemon_request):
+        return True
     state = _read_state()
     return bool(state and _owned_pids(state) and _tunnel_ready(state["interface"]))
 
 
 def active_connection_name() -> Optional[str]:
+    if sys.platform == "darwin":
+        from ._connect_macos import active_connection_name as mac_active_connection_name
+        return mac_active_connection_name()
+    if _linux_daemon_available():
+        name = daemon_active_connection_name(request_fn=_linux_daemon_request)
+        if name:
+            return name
     return _read_state().get("connection_name") if is_connected() else None
 
 
@@ -112,6 +172,19 @@ def disconnect(force: bool = False, use_pkexec: bool = False, *, _mark_intent: b
     if sys.platform == "darwin":
         from ._connect_macos import disconnect as mac_disconnect
         return mac_disconnect(force)
+    if _linux_daemon_available():
+        try:
+            ok, err_code, _msg = daemon_disconnect(
+                force=force,
+                request_fn=_linux_daemon_request,
+                clear_cookies_fn=clear_cookies,
+            )
+            if ok:
+                return True
+            if err_code == "permission_denied":
+                return False
+        except (OSError, ValueError, TypeError):
+            pass
     state = _read_state()
     if not state:
         if force:
@@ -126,8 +199,12 @@ def disconnect(force: bool = False, use_pkexec: bool = False, *, _mark_intent: b
         time.sleep(0.1)
     # Do not SIGKILL: that skips OpenConnect's route/DNS teardown script.
     stopped = not _owned_pids(state)
-    if stopped and force:
-        clear_cookies()
+    if stopped:
+        if force:
+            clear_cookies()
+        elif state.get("connection_name"):
+            # Both SIGINT and SIGTERM log the OpenConnect session off at the gateway.
+            clear_cookies(state["connection_name"])
     return stopped
 
 
@@ -173,6 +250,43 @@ def _redact_output(line: str) -> str:
                   r"\1<redacted>", line)
 
 
+def _connect_via_linux_daemon(
+    vpn_server: str,
+    protocol: str,
+    cookies: dict,
+    no_dtls: bool = False,
+    username: Optional[str] = None,
+    connection_name: Optional[str] = None,
+    cached_usergroup: Optional[str] = None,
+    cancel_callback: Optional[Callable[[], bool]] = None,
+    connected_callback: Optional[Callable[[], None]] = None,
+    progress_callback: Optional[Callable[[str], None]] = None,
+    gp_auth_interface: str = "portal",
+    gp_os_version: Optional[str] = None,
+    disconnect_force_callback: Optional[Callable[[], bool]] = None,
+) -> bool:
+    return connect_via_daemon(
+        vpn_server,
+        protocol,
+        cookies,
+        request_fn=_linux_daemon_request,
+        disconnect_fn=disconnect,
+        store_cookies_fn=store_cookies,
+        sleep_fn=lambda seconds: time.sleep(seconds),
+        no_dtls=no_dtls,
+        username=username,
+        connection_name=connection_name,
+        cached_usergroup=cached_usergroup,
+        cancel_callback=cancel_callback,
+        connected_callback=connected_callback,
+        progress_callback=progress_callback,
+        gp_auth_interface=gp_auth_interface,
+        gp_os_version=gp_os_version,
+        disconnect_force_callback=disconnect_force_callback,
+        poll_interval=0.5,
+    )
+
+
 def connect_vpn(
     vpn_server: str, protocol: str, cookies: dict, no_dtls: bool = False,
     username: Optional[str] = None, allow_fallback: bool = False,
@@ -190,12 +304,36 @@ def connect_vpn(
     """
     if sys.platform == "darwin":
         from ._connect_macos import connect_vpn as mac_connect
-        return mac_connect(vpn_server, protocol, cookies.copy(), no_dtls, username,
-                           allow_fallback, connection_name, cached_usergroup, use_pkexec)
+        return mac_connect(
+            vpn_server, protocol, cookies.copy(), no_dtls, username,
+            allow_fallback, connection_name, cached_usergroup, use_pkexec,
+            cancel_callback=cancel_callback,
+            connected_callback=connected_callback,
+            progress_callback=progress_callback,
+            gp_auth_interface=gp_auth_interface,
+            gp_os_version=gp_os_version,
+            disconnect_force_callback=disconnect_force_callback,
+        )
     if protocol not in {"anyconnect", "gp"}:
         raise ValueError(f"Unsupported VPN protocol: {protocol}")
     if cancel_callback and cancel_callback():
         return True
+    if _linux_daemon_available():
+        return _connect_via_linux_daemon(
+            vpn_server=vpn_server,
+            protocol=protocol,
+            cookies=cookies,
+            no_dtls=no_dtls,
+            username=username,
+            connection_name=connection_name,
+            cached_usergroup=cached_usergroup,
+            cancel_callback=cancel_callback,
+            connected_callback=connected_callback,
+            progress_callback=progress_callback,
+            gp_auth_interface=gp_auth_interface,
+            gp_os_version=gp_os_version,
+            disconnect_force_callback=disconnect_force_callback,
+        )
     directory = _state_dir()
     with (directory / "lock").open("a") as lease:
         try:
@@ -207,12 +345,13 @@ def connect_vpn(
             raise RuntimeError("An owned VPN tunnel is already active; disconnect it first")
         (directory / "stop").unlink(missing_ok=True)
         interface = "msso" + uuid.uuid4().hex[:10]
-        binary = get_openconnect_binary(protocol)
+        binary = _resolve_linux_openconnect_binary(protocol)
         cmd = [binary, "--verbose", f"--protocol={protocol}", f"--interface={interface}",
                "--non-inter", "--reconnect-timeout=300", f"--force-dpd={10 if protocol == 'gp' else 30}"]
         if no_dtls:
             cmd.append("--no-dtls")
         env = os.environ.copy()
+        explicit_gp_os = bool(gp_os_version and gp_os_version.strip() and gp_os_version.strip().lower() != "auto")
         if protocol == "gp":
             # Only the validated auth-interface chooses portal vs gateway mode.
             cookie, group = select_gp_cookie(cookies, gp_auth_interface)
@@ -227,12 +366,11 @@ def connect_vpn(
             hip_wrapper = get_gp_hip_report_wrapper()
             if hip_wrapper:
                 cmd.append(f"--csd-wrapper={hip_wrapper}")
-            env["MS_SSO_GP_OS_VERSION"] = (gp_os_version if gp_os_version and gp_os_version.lower() != "auto"
-                                            else get_gp_os_version())
+            env["MS_SSO_GP_OS_VERSION"] = (gp_os_version.strip() if explicit_gp_os else get_gp_os_version())
         else:
             payload = ("cookie=" + build_anyconnect_cookie_header(cookies) + "\n").encode()
             cmd.append("--config=/dev/stdin")
-        cmd.append(vpn_server)
+        cmd.extend(["--", vpn_server])
         state = {"interface": interface, "binary": binary, "connection_name": connection_name}
         (directory / "session.json").write_text(json.dumps(state))
         process = None
@@ -241,9 +379,10 @@ def connect_vpn(
             if os.geteuid() != 0:
                 if not use_pkexec:
                     subprocess.run(["sudo", "-v"], check=True)
-                if protocol == "gp":
-                    # Elevation filters environment; forward only this explicit
-                    # non-secret HIP identity as an argv element, without a shell.
+                if protocol == "gp" and explicit_gp_os:
+                    # Only wrap in /usr/bin/env for an explicit custom OS string;
+                    # default auto-detection happens inside gp_hipreport.py so
+                    # pkexec directly matches org.openconnect.policy (/usr/sbin/openconnect).
                     cmd = ["/usr/bin/env", "MS_SSO_GP_OS_VERSION=" + env["MS_SSO_GP_OS_VERSION"], *cmd]
                 cmd.insert(0, "pkexec" if use_pkexec else "sudo")
             with _private_input(payload) as stdin:

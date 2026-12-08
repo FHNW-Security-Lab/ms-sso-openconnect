@@ -29,6 +29,10 @@ class FrontendAuthBoundaryTests(unittest.TestCase):
         self.backend.get_connection.return_value = {"mfa_preference": "push"}
         self.backend.get_stored_cookies.return_value = None
         self.backend.connect_vpn.return_value = True
+        self.backend.is_connected.return_value = False
+        platform_patch = patch.object(sys, "platform", "linux")
+        platform_patch.start()
+        self.addCleanup(platform_patch.stop)
 
     def test_worker_auth_uncertainty_ends_activation_without_replay(self):
         self.backend.do_saml_auth.side_effect = SamlSensitiveActionError("password dispatch uncertain")
