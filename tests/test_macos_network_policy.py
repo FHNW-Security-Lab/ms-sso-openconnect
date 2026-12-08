@@ -436,6 +436,141 @@ class NetworkPolicyTests(unittest.TestCase):
         with patch.object(policy, "_run", fake_ps):
             self.assertIsNone(REAL_PROCESS_INFO(99999))
 
+    def test_roaming_to_new_wifi_cleans_up_stale_vpngateway_route_and_prunes_orphans(self):
+        # Simulate connecting to 147.86.3.240 at work (gw 10.138.243.166),
+        # then roaming home to FRITZ!Box (gw 192.168.178.1) where upstream
+        # vpnc-script fails to delete the old host route because default gw changed.
+        current_gw = ["10.138.243.166"]
+        inet_routes = {
+            "0.0.0.0/0": {"prefix": "0.0.0.0/0", "gateway": "10.138.243.166", "interface": "en0",
+                          "flags": {"UP", "GATEWAY", "STATIC"}},
+        }
+        inet6_routes = {}
+
+        def fake_run(argv, **kwargs):
+            if argv[0] == "/usr/sbin/netstat":
+                is6 = argv[3] == "inet6"
+                table = inet6_routes if is6 else inet_routes
+                flag_map = {"UP": "U", "GATEWAY": "G", "REJECT": "R", "STATIC": "S",
+                            "PROTO1": "1", "PROTO2": "2", "HOST": "H"}
+                rows = ["Destination Gateway Flags Netif Expire"]
+                for r in table.values():
+                    dst = "default" if r["prefix"] in {"0.0.0.0/0", "::/0"} else r["prefix"].split("/")[0] if "HOST" in r["flags"] else r["prefix"]
+                    flags = "".join(flag_map[f] for f in sorted(r["flags"]) if f in flag_map)
+                    rows.append(f"{dst} {r['gateway']} {flags} {r['interface']}")
+                return subprocess.CompletedProcess(argv, 0, "\n".join(rows), "")
+            if argv[0] != policy.ROUTE:
+                env = kwargs["env"]
+                gw_ip = env["VPNGATEWAY"]
+                if env["reason"] in {"connect", "attempt-reconnect"}:
+                    if gw_ip + "/32" not in inet_routes:
+                        inet_routes[gw_ip + "/32"] = {
+                            "prefix": gw_ip + "/32", "gateway": current_gw[0], "interface": "en0",
+                            "flags": {"UP", "GATEWAY", "HOST", "STATIC"},
+                        }
+                elif env["reason"] == "disconnect":
+                    # Mirror real macOS vpnc-script bug: only deletes if gw matches current default gw.
+                    existing = inet_routes.get(gw_ip + "/32")
+                    if existing and existing["gateway"] == current_gw[0]:
+                        del inet_routes[gw_ip + "/32"]
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            if argv[2] == "add":
+                prefix = argv[5]
+                inet6_routes[prefix] = {
+                    "prefix": prefix, "gateway": "::1", "interface": "lo0",
+                    "flags": {"UP", "GATEWAY", "STATIC", "REJECT", "PROTO1", "PROTO2"},
+                }
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            if argv[2] == "delete":
+                if "-inet" in argv and "-host" in argv:
+                    addr, gw = argv[5], argv[6]
+                    existing = inet_routes.get(addr + "/32")
+                    if existing and existing["gateway"] == gw:
+                        del inet_routes[addr + "/32"]
+                        return subprocess.CompletedProcess(argv, 0, "", "")
+                    return subprocess.CompletedProcess(argv, 1, "", "not in table")
+                inet6_routes.pop(argv[5], None)
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            # route -n get
+            version = 6 if argv[3] == "-inet6" else 4
+            target = argv[4]
+            if version == 4:
+                if target == current_gw[0]:
+                    # Active gateway is directly on-link (no GATEWAY flag).
+                    out = (f"destination: {target}\ninterface: en0\n"
+                           "flags: <UP,HOST,DONE,LLINFO,WASCLONED>\n")
+                elif target == "10.20.30.1":
+                    # Live secondary Ethernet NIC gateway is directly on-link on en5.
+                    out = ("destination: 10.20.30.0\nmask: 255.255.255.0\n"
+                           "interface: en5\nflags: <UP,DONE,CLONING,STATIC>\n")
+                elif target == "10.138.243.166":
+                    # Old office gateway is off-subnet after roaming home.
+                    out = (f"destination: default\nmask: default\ngateway: {current_gw[0]}\n"
+                           "interface: en0\nflags: <UP,GATEWAY,DONE,STATIC>\n")
+                else:
+                    out = "destination: default\nmask: default\ngateway: 10.1.2.3\ninterface: utun4\nflags: <UP,GATEWAY>\n"
+                return subprocess.CompletedProcess(argv, 0, out, "")
+            out = "destination: ::\nmask: 8000::\ngateway: ::1\ninterface: lo0\nflags: <UP,GATEWAY,REJECT>\n"
+            return subprocess.CompletedProcess(argv, 0, out, "")
+
+        with patch.object(policy, "_run", fake_run):
+            # 1. Connect at work (10.138.243.166)
+            self.connect(VPNGATEWAY="147.86.3.240")
+            self.assertEqual(inet_routes["147.86.3.240/32"]["gateway"], "10.138.243.166")
+
+            # 2. Roam home (192.168.178.1); attempt-reconnect replaces stale route with new gateway!
+            current_gw[0] = "192.168.178.1"
+            inet_routes["0.0.0.0/0"]["gateway"] = "192.168.178.1"
+            self.assertEqual(self.script(reason="attempt-reconnect", VPNGATEWAY="147.86.3.240"), 0)
+            self.assertEqual(inet_routes["147.86.3.240/32"]["gateway"], "192.168.178.1")
+
+            # 3. Roam again before disconnect; disconnect cleans up even though vpnc-script missed it!
+            inet_routes["147.86.3.240/32"]["gateway"] = "10.138.243.166"
+            state = self.state()
+            state["vpnc_gateway_route"]["gateway"] = "10.138.243.166"
+            (self.state_dir / (self.token + ".json")).write_text(json.dumps(state))
+            self.assertEqual(self.script(reason="disconnect", VPNGATEWAY="147.86.3.240"), 0)
+            self.assertNotIn("147.86.3.240/32", inet_routes)
+
+            # 4. Self-heal an already-orphaned route with no session state left behind.
+            inet_routes["147.86.3.240/32"] = {
+                "prefix": "147.86.3.240/32", "gateway": "10.138.243.166", "interface": "en0",
+                "flags": {"UP", "GATEWAY", "HOST", "STATIC"},
+            }
+            self.assertTrue(policy.prune_orphaned_host_route("147.86.3.240"))
+            self.assertNotIn("147.86.3.240/32", inet_routes)
+
+            # 5. Never delete a host route pointing to the active on-link gateway.
+            inet_routes["147.86.3.240/32"] = {
+                "prefix": "147.86.3.240/32", "gateway": "192.168.178.1", "interface": "en0",
+                "flags": {"UP", "GATEWAY", "HOST", "STATIC"},
+            }
+            self.assertFalse(policy.prune_orphaned_host_route("147.86.3.240"))
+            self.assertIn("147.86.3.240/32", inet_routes)
+
+            # 6. Cross-interface roaming (unplugged Ethernet en5 -> home Wi-Fi en0) IS pruned,
+            #    while a live secondary NIC gateway (en5 on-link) or tunnel interface (utun3) is NOT.
+            inet_routes["147.86.3.240/32"] = {
+                "prefix": "147.86.3.240/32", "gateway": "10.138.243.166", "interface": "en5",
+                "flags": {"UP", "GATEWAY", "HOST", "STATIC"},
+            }
+            self.assertTrue(policy.prune_orphaned_host_route("147.86.3.240"))
+            self.assertNotIn("147.86.3.240/32", inet_routes)
+
+            inet_routes["147.86.3.240/32"] = {
+                "prefix": "147.86.3.240/32", "gateway": "10.20.30.1", "interface": "en5",
+                "flags": {"UP", "GATEWAY", "HOST", "STATIC"},
+            }
+            self.assertFalse(policy.prune_orphaned_host_route("147.86.3.240"))
+            self.assertIn("147.86.3.240/32", inet_routes)
+
+            inet_routes["147.86.3.240/32"] = {
+                "prefix": "147.86.3.240/32", "gateway": "10.138.243.166", "interface": "utun3",
+                "flags": {"UP", "GATEWAY", "HOST", "STATIC"},
+            }
+            self.assertFalse(policy.prune_orphaned_host_route("147.86.3.240"))
+            self.assertIn("147.86.3.240/32", inet_routes)
+
 
 if __name__ == "__main__":
     unittest.main()

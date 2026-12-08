@@ -638,6 +638,119 @@ def _apply_policy(state):
     _save(state)
 
 
+def _is_stale_gateway(gateway, version, tundev=""):
+    """Return True when a recorded gateway IP is no longer reachable on the current subnet."""
+    if not gateway or gateway.startswith("link#"):
+        return False
+    physical = _physical_default_gateway(version, tundev)
+    if physical and physical[0] == gateway:
+        return False
+    if version == 4:
+        gw_route = _route_lookup(gateway.split("%", 1)[0], 4)
+        return bool(
+            gw_route is None
+            or "GATEWAY" in gw_route["flags"]
+            or gw_route.get("prefix") == "0.0.0.0/0"
+        )
+    return bool(physical and physical[0] != gateway)
+
+
+def _record_vpnc_gateway_route(state, env):
+    """Track vpnc-script's VPNGATEWAY host route so roaming never strands a stale route."""
+    gateway_ip = env.get("VPNGATEWAY")
+    if not gateway_ip:
+        return
+    try:
+        parsed = ipaddress.ip_address(gateway_ip)
+    except ValueError:
+        return
+    version = parsed.version
+    prefix = str(parsed) + ("/128" if version == 6 else "/32")
+    try:
+        existing = _exact_route(prefix, version)
+    except NetworkPolicyError:
+        return
+    if not existing or existing["prefix"] != prefix:
+        return
+    if not ({"UP", "GATEWAY", "HOST", "STATIC"} <= existing["flags"]):
+        return
+    # Do not shadow a route directly owned by _ensure_outer_gateway (-proto1 -proto2).
+    if OWNED_ROUTE_FLAGS <= existing["flags"]:
+        return
+    record = {
+        "address": str(parsed),
+        "prefix": prefix,
+        "gateway": existing["gateway"],
+        "interface": existing["interface"],
+        "version": version,
+    }
+    if state.get("vpnc_gateway_route") != record:
+        state["vpnc_gateway_route"] = record
+        _save(state)
+
+
+def _remove_stale_vpnc_gateway_route(state, *, only_if_stale=True):
+    """Remove a vpnc-script VPNGATEWAY host route left behind after Wi-Fi/network roaming."""
+    record = state.get("vpnc_gateway_route")
+    if not record:
+        return
+    version = record["version"]
+    tundev = (state.get("env") or {}).get("TUNDEV", "")
+    try:
+        existing = _exact_route(record["prefix"], version)
+    except NetworkPolicyError:
+        return
+    if not existing or existing["prefix"] != record["prefix"]:
+        state["vpnc_gateway_route"] = None
+        _save(state)
+        return
+    if existing.get("gateway") != record["gateway"]:
+        state["vpnc_gateway_route"] = None
+        _save(state)
+        return
+    if only_if_stale and not _is_stale_gateway(record["gateway"], version, tundev):
+        return
+    flag = "-inet6" if version == 6 else "-inet"
+    result = _run([ROUTE, "-n", "delete", flag, "-host", record["address"], record["gateway"]])
+    if result.returncode == 0:
+        state["vpnc_gateway_route"] = None
+        _save(state)
+
+
+@_public
+def prune_orphaned_host_route(address):
+    """Remove an orphaned static host route to a VPN server via an off-subnet dead gateway.
+
+    Protects against routes leaked by upstream vpnc-script (or prior app versions)
+    when macOS roams to a different Wi-Fi network whose subnet no longer contains
+    the old gateway IP.
+    """
+    _require_root()
+    try:
+        parsed = ipaddress.ip_address(str(address).strip())
+    except ValueError:
+        return False
+    version = parsed.version
+    prefix = str(parsed) + ("/128" if version == 6 else "/32")
+    existing = _exact_route(prefix, version)
+    if not existing or existing["prefix"] != prefix:
+        return False
+    if not ({"UP", "GATEWAY", "HOST", "STATIC"} <= existing["flags"]):
+        return False
+    if not existing["interface"] or existing["interface"].startswith(("lo", "utun", "tun", "ppp", "ipsec")):
+        return False
+    physical = _physical_default_gateway(version, "")
+    if not physical:
+        return False
+    if version == 6 and existing["interface"] != physical[1]:
+        return False
+    if not _is_stale_gateway(existing["gateway"], version, ""):
+        return False
+    flag = "-inet6" if version == 6 else "-inet"
+    result = _run([ROUTE, "-n", "delete", flag, "-host", str(parsed), existing["gateway"]])
+    return result.returncode == 0
+
+
 def _cleanup_owned(state):
     if state["dns"]:
         network_dns.remove_dns(state["dns"]["key"], state["dns"]["config"])
@@ -646,6 +759,7 @@ def _cleanup_owned(state):
     _remove_guards(state)
     _remove_tunnel_routes(state)
     _remove_outer_gateway_route(state)
+    _remove_stale_vpnc_gateway_route(state, only_if_stale=True)
 
 
 @_public
@@ -747,14 +861,17 @@ def run_network_script():
                 _base_script(env)
                 return 0
             if reason == "attempt-reconnect":
-                # The physical network may be down. Keep the previous guards
-                # and DNS, and let base refresh only its VPN gateway exception.
+                # If the Mac roamed to a different network, clear the stale host
+                # route to the old Wi-Fi gateway so vpnc-script can add the new one.
+                _remove_stale_vpnc_gateway_route(state, only_if_stale=True)
                 _base_script(env)
+                _record_vpnc_gateway_route(state, env)
                 return 0
             state["env"] = env
             state["status"] = "configuring"
             _save(state)
             _base_script(env)
+            _record_vpnc_gateway_route(state, env)
             _apply_policy(state)
             return 0
     except Exception as exc:

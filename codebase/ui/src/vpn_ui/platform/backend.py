@@ -298,6 +298,17 @@ class VPNBackend(SharedBackendMixin):
         from core.connect import disconnect
         return disconnect(force=force, use_pkexec=True)
 
+    def cleanup_stale_route(self, address: str) -> int:
+        """Ask the privileged helper to prune an orphaned off-subnet host route."""
+        if not (_IS_MACOS or self.uses_helper_daemon()):
+            return 0
+        try:
+            result = self._daemon_result("cleanup_stale_route", {"address": address})
+            removed = result.get("removed", 0)
+            return removed if isinstance(removed, int) else 0
+        except (MacOSHelperUnavailable, VPNConnectionError):
+            return 0
+
     def is_connected(self, require_helper: bool = False) -> bool:
         if _IS_MACOS or require_helper:
             return self._is_connected_via_helper(require_helper=require_helper)

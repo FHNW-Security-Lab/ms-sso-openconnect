@@ -82,11 +82,8 @@ def _text(value, label: str, optional: bool = False) -> None:
         raise RPCError(-32602, f"Invalid {label}")
 
 
-def validate_connect_params(params: dict) -> None:
-    """Strictly validate all JSON-RPC connect parameters before touching OpenConnect."""
-    if set(params) - ALLOWED_CONNECT_KEYS:
-        raise RPCError(-32602, "Unsupported connection option")
-    address = params.get("address")
+def validate_vpn_address(address) -> str:
+    """Validate a VPN server address/hostname and return its parsed hostname."""
     _text(address, "VPN address")
     try:
         parsed = urlsplit(address if "://" in address else "https://" + address)
@@ -106,6 +103,14 @@ def validate_connect_params(params: dict) -> None:
             raise ValueError
     except ValueError:
         raise RPCError(-32602, "Invalid VPN address") from None
+    return parsed.hostname
+
+
+def validate_connect_params(params: dict) -> None:
+    """Strictly validate all JSON-RPC connect parameters before touching OpenConnect."""
+    if set(params) - ALLOWED_CONNECT_KEYS:
+        raise RPCError(-32602, "Unsupported connection option")
+    validate_vpn_address(params.get("address"))
     protocol = params.get("protocol", "anyconnect")
     if not isinstance(protocol, str) or protocol not in {"anyconnect", "gp"}:
         raise RPCError(-32602, "Unsupported VPN protocol")
@@ -324,6 +329,9 @@ class BaseVPNDaemon:
     async def _cleanup_stale_state(self) -> None:
         pass
 
+    async def _cleanup_stale_route(self, hostname: str) -> int:
+        return 0
+
     async def _active_status(self, process: subprocess.Popen) -> dict:
         return {
             "connected": not self._connecting,
@@ -393,6 +401,7 @@ class BaseVPNDaemon:
             "connect": self._handle_connect,
             "disconnect": self._handle_disconnect,
             "status": self._handle_status,
+            "cleanup_stale_route": self._handle_cleanup_stale_route,
         }
         if method not in handlers:
             raise RPCError(-32601, "Unknown method")
@@ -413,6 +422,16 @@ class BaseVPNDaemon:
 
     async def _handle_ping(self, params: dict) -> dict:
         return {"pong": True, "version": DAEMON_VERSION}
+
+    async def _handle_cleanup_stale_route(self, params: dict) -> dict:
+        if set(params) != {"address"}:
+            raise RPCError(-32602, "Invalid route cleanup options")
+        hostname = validate_vpn_address(params.get("address"))
+        async with self._lifecycle_lock:
+            if self._openconnect_proc and self._openconnect_proc.poll() is None:
+                return {"success": True, "removed": 0}
+            removed = await self._cleanup_stale_route(hostname)
+        return {"success": True, "removed": removed}
 
     async def _handle_connect(self, params: dict) -> dict:
         validate_connect_params(params)

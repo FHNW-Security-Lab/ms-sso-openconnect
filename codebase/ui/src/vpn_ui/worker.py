@@ -74,16 +74,32 @@ _OFFLINE_ERROR_MARKERS = (
     "err_network_changed",
     "err_network_io_suspended",
     "err_address_unreachable",
+    "can't assign requested address",
+    "cannot assign requested address",
     "temporary failure in name resolution",
     "nodename nor servname",
     "network is unreachable",
     "no route to host",
 )
 
+_STALE_ROUTE_ERROR_MARKERS = (
+    "err_address_invalid",
+    "err_address_unreachable",
+    "can't assign requested address",
+    "cannot assign requested address",
+    "no route to host",
+    "network is unreachable",
+)
+
 
 def _is_offline_error(message: str) -> bool:
     text = str(message or "").lower()
     return any(marker in text for marker in _OFFLINE_ERROR_MARKERS)
+
+
+def _is_stale_route_error(message: str) -> bool:
+    text = str(message or "").lower()
+    return any(marker in text for marker in _STALE_ROUTE_ERROR_MARKERS)
 
 
 def _vpn_host_from_address(address: str) -> Optional[str]:
@@ -293,26 +309,46 @@ class VPNConnectWorker(QObject):
                     self.progress.emit("Trying saved session...")
                 else:
                     self.progress.emit(f"Authenticating to {name}...")
-                    try:
-                        cookies = self.backend.do_saml_auth(
-                            vpn_server=address, username=username, password=password,
-                            totp_secret=totp_secret, protocol=protocol, headless=not self.visible,
-                            debug=self.debug, gp_auth_interface=gp_interface,
-                            gp_os_version=options.get("gp_os_version") or None,
-                            mfa_preference=options.get("mfa_preference", "auto"),
-                            cancel_callback=self._cancelled.is_set,
-                            progress_callback=self._auth_progress,
-                            number_match_callback=self._show_number,
-                        )
-                    except SamlSensitiveActionError:
-                        # A credential may already have been dispatched.
-                        raise
-                    except Exception as exc:
-                        offline_failure = _is_offline_error(str(exc))
-                        message = self._safe_error(f"Sign-in unavailable: {exc}")
-                        if first_auth_failure is None:
-                            first_auth_failure = message
-                        self.progress.emit(message)
+                    auth_ok = False
+                    for auth_try in range(2):
+                        try:
+                            cookies = self.backend.do_saml_auth(
+                                vpn_server=address, username=username, password=password,
+                                totp_secret=totp_secret, protocol=protocol, headless=not self.visible,
+                                debug=self.debug, gp_auth_interface=gp_interface,
+                                gp_os_version=options.get("gp_os_version") or None,
+                                mfa_preference=options.get("mfa_preference", "auto"),
+                                cancel_callback=self._cancelled.is_set,
+                                progress_callback=self._auth_progress,
+                                number_match_callback=self._show_number,
+                            )
+                            auth_ok = True
+                            break
+                        except SamlSensitiveActionError:
+                            # A credential may already have been dispatched.
+                            raise
+                        except Exception as exc:
+                            exc_text = str(exc)
+                            offline_failure = _is_offline_error(exc_text)
+                            if auth_try == 0 and _is_stale_route_error(exc_text):
+                                prune = getattr(self.backend, "cleanup_stale_route", None)
+                                if callable(prune):
+                                    try:
+                                        removed = prune(address)
+                                    except Exception:
+                                        removed = 0
+                                    if isinstance(removed, int) and removed > 0:
+                                        offline_failure = False
+                                        self.progress.emit("Cleared stale VPN route after network change; retrying...")
+                                        if self._cancelled.is_set():
+                                            break
+                                        continue
+                            message = self._safe_error(f"Sign-in unavailable: {exc}")
+                            if first_auth_failure is None:
+                                first_auth_failure = message
+                            self.progress.emit(message)
+                            break
+                    if not auth_ok:
                         break
                     offline_failure = False
                     group = None

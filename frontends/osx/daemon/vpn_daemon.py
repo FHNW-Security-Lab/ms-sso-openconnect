@@ -14,6 +14,7 @@ import html
 import os
 from pathlib import Path
 import re
+import socket
 import subprocess
 import sys
 from typing import Optional
@@ -293,6 +294,23 @@ class VPNDaemon(BaseVPNDaemon):
 
     async def _cleanup_stale_state(self) -> None:
         await asyncio.to_thread(network_policy.cleanup_stale_sessions)
+
+    async def _cleanup_stale_route(self, hostname: str) -> int:
+        try:
+            infos = await asyncio.to_thread(socket.getaddrinfo, hostname, None)
+        except OSError:
+            return 0
+        addresses = sorted({info[4][0] for info in infos if info and info[4]})
+        removed = 0
+        for address in addresses:
+            try:
+                if await asyncio.to_thread(network_policy.prune_orphaned_host_route, address):
+                    removed += 1
+            except network_policy.NetworkPolicyError:
+                pass
+        if removed:
+            print(f"[Daemon] Pruned {removed} orphaned VPN host route(s)", flush=True)
+        return removed
 
 
 def check_helper(path: str = SOCKET_PATH) -> bool:

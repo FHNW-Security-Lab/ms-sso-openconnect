@@ -465,6 +465,59 @@ class LinuxDaemonAndConnectTests(unittest.IsolatedAsyncioTestCase):
         backend.connect_vpn.assert_called_once()
         self.assertEqual(connected_events, ["FHNW"])
 
+    async def test_macos_daemon_and_worker_self_heal_orphaned_host_route_on_err_address_invalid(self):
+        from vpn_ui.worker import VPNConnectWorker
+
+        macos_spec = importlib.util.spec_from_file_location(
+            "macos_daemon_prune_route_test", ROOT / "frontends/osx/daemon/vpn_daemon.py",
+        )
+        macos_daemon = importlib.util.module_from_spec(macos_spec)
+        sys.path.insert(0, str(ROOT / "frontends/osx/daemon"))
+        try:
+            macos_spec.loader.exec_module(macos_daemon)
+        finally:
+            sys.path.pop(0)
+
+        daemon = macos_daemon.VPNDaemon()
+        fake_addrinfo = [(2, 1, 6, "", ("147.86.3.240", 0))]
+        with patch.object(macos_daemon.socket, "getaddrinfo", return_value=fake_addrinfo), \
+                patch.object(macos_daemon.network_policy, "prune_orphaned_host_route", return_value=True) as prune:
+            res = await daemon._dispatch("cleanup_stale_route", {"address": "vpn.fhnw.ch"})
+        self.assertEqual(res, {"success": True, "removed": 1})
+        prune.assert_called_once_with("147.86.3.240")
+
+        # Worker invokes cleanup_stale_route when ERR_ADDRESS_INVALID or macOS Errno 49 hits
+        # and retries immediately in-place even when auto_reconnect is disabled.
+        for error_msg in (
+            "Page.goto: net::ERR_ADDRESS_INVALID at https://vpn.fhnw.ch/+CSCOE+/saml/sp/login",
+            "<urlopen error [Errno 49] Can't assign requested address>",
+        ):
+            with self.subTest(error_msg=error_msg):
+                backend = Mock()
+                backend.get_config.return_value = ("FHNW", "vpn.fhnw.ch", "anyconnect", "alice", "fixture-password", "")
+                backend.get_connection.return_value = {"auto_reconnect": False}
+                backend.get_stored_cookies.return_value = None
+                backend.uses_helper_daemon.return_value = False
+                backend.cleanup_stale_route.return_value = 1
+                backend.do_saml_auth.side_effect = [
+                    RuntimeError(error_msg),
+                    {"webvpn": "fresh-token"},
+                ]
+                backend.connect_vpn.return_value = True
+
+                worker = VPNConnectWorker(backend, "FHNW")
+                progress = []
+                worker.progress.connect(progress.append)
+                worker._cancelled.wait = lambda _seconds: False
+                with patch.object(sys, "platform", "linux"):
+                    worker.run()
+
+                backend.cleanup_stale_route.assert_called_once_with("vpn.fhnw.ch")
+                self.assertIn("Cleared stale VPN route after network change; retrying...", progress)
+                self.assertFalse(any("Connection lost or expired" in line for line in progress))
+                self.assertEqual(backend.do_saml_auth.call_count, 2)
+                backend.connect_vpn.assert_called_once()
+
 
 class CiscoAnyConnectAuthTests(unittest.TestCase):
     def test_anyconnect_start_url_preserves_custom_tunnel_group_and_defaults_safely(self):
