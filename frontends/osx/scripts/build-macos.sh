@@ -175,6 +175,11 @@ mv "$BUILD_DIR/dist/MS SSO OpenConnect.app" "$PKG_ROOT/Applications/"
 echo "Installing Playwright Chromium..."
 BROWSERS_DIR="$PKG_ROOT/Applications/MS SSO OpenConnect.app/Contents/Resources/browsers"
 mkdir -p "$BROWSERS_DIR"
+if [[ -n "${MS_SSO_BROWSERS_CACHE:-}" && -d "${MS_SSO_BROWSERS_CACHE}" ]]; then
+    for cached_browser in "${MS_SSO_BROWSERS_CACHE}"/chromium-* "${MS_SSO_BROWSERS_CACHE}"/chromium_headless_shell-* "${MS_SSO_BROWSERS_CACHE}"/ffmpeg-*; do
+        [[ -d "$cached_browser" ]] && cp -RP "$cached_browser" "$BROWSERS_DIR/"
+    done
+fi
 PLAYWRIGHT_BROWSERS_PATH="$BROWSERS_DIR" playwright install chromium
 
 deactivate

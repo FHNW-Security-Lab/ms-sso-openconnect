@@ -149,7 +149,10 @@ class VPNDaemon(BaseVPNDaemon):
     def _network_error(code: str) -> dict:
         return {
             "success": False,
-            "retryable": False,
+            # Transient route/gateway setup errors during sleep/wake or Wi-Fi roaming
+            # are safe to retry once the child has been stopped and cleaned up;
+            # failed cleanup remains non-retryable until network state is restored.
+            "retryable": code == "network_setup_failed",
             "error_code": code,
             "message": "VPN network settings could not be safely applied or restored; reconnect or reinstall the macOS package",
         }

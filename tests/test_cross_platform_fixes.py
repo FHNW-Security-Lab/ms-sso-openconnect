@@ -355,6 +355,116 @@ class LinuxDaemonAndConnectTests(unittest.IsolatedAsyncioTestCase):
         backend.do_saml_auth.assert_called_once()
         self.assertEqual(errors, ["Linux helper offline"])
 
+    async def test_status_synchronously_cleans_up_exited_process_before_reporting_disconnected(self):
+        macos_spec = importlib.util.spec_from_file_location(
+            "macos_daemon_status_cleanup_test", ROOT / "frontends/osx/daemon/vpn_daemon.py",
+        )
+        macos_daemon = importlib.util.module_from_spec(macos_spec)
+        sys.path.insert(0, str(ROOT / "frontends/osx/daemon"))
+        try:
+            macos_spec.loader.exec_module(macos_daemon)
+        finally:
+            sys.path.pop(0)
+
+        daemon = macos_daemon.VPNDaemon()
+        proc = FakeProcess(exit_status=1)
+        daemon._openconnect_proc = proc
+        daemon._network_session = "b" * 32
+        daemon._current_connection = "FHNW"
+
+        with patch.object(macos_daemon.network_policy, "cleanup_session") as cleanup:
+            status = await daemon._dispatch("status", {})
+
+        self.assertFalse(status["connected"])
+        cleanup.assert_called_once_with("b" * 32)
+        self.assertIsNone(daemon._openconnect_proc)
+        self.assertIsNone(daemon._network_session)
+
+        # Transient network_setup_failed is retryable; network_cleanup_failed stays fail-closed.
+        self.assertTrue(daemon._network_error("network_setup_failed")["retryable"])
+        self.assertFalse(daemon._network_error("network_cleanup_failed")["retryable"])
+
+    async def test_linux_daemon_stops_stale_process_after_dead_tunnel_grace_period(self):
+        daemon = linux_daemon.LinuxVPNDaemon()
+        proc = FakeProcess()
+        daemon._openconnect_proc = proc
+        daemon._interface = "msso0123456789"
+        daemon._connecting = False
+        daemon._current_connection = "Unibas"
+        daemon.DEAD_TUNNEL_GRACE_SECONDS = 1.0
+
+        now = [100.0]
+        with patch.object(linux_daemon, "_tunnel_ready", return_value=False), \
+                patch.object(linux_daemon.time, "monotonic", side_effect=lambda: now[0]):
+            # First tick records loss timestamp without killing yet.
+            self.assertFalse(await daemon._watch_tick_failed(proc))
+            # Active status stays connected during brief flap so worker won't hit already_connected.
+            status = await daemon._dispatch("status", {})
+            self.assertTrue(status["connected"])
+            # After grace period elapses with tunnel still down, watcher signals teardown.
+            now[0] = 102.0
+            self.assertTrue(await daemon._watch_tick_failed(proc))
+
+    def test_worker_waits_for_network_recovery_and_does_not_redact_short_flag_cookies(self):
+        from vpn_ui.worker import VPNConnectWorker
+        import vpn_ui.worker as worker_mod
+
+        backend = Mock()
+        backend.get_config.return_value = ("FHNW", "vpn.fhnw.ch", "anyconnect", "alice", "fixture-password", "")
+        backend.get_connection.return_value = {"auto_reconnect": True}
+        backend.get_stored_cookies.return_value = ({"webvpnlogin": "1", "webvpn": "long-secret-cookie"}, None)
+        backend.do_saml_auth.side_effect = [
+            RuntimeError("Page.goto: net::ERR_ADDRESS_INVALID at https://vpn.fhnw.ch/+CSCOE+/saml/sp/login"),
+            {"webvpn": "fresh-secret-cookie", "webvpnlogin": "1"},
+        ]
+        backend.connect_vpn.side_effect = [False, True]
+        backend.is_connected.return_value = False
+        backend.uses_helper_daemon.return_value = False
+
+        worker = VPNConnectWorker(backend, "FHNW")
+        progress = []
+        worker.progress.connect(progress.append)
+        worker._cancelled.wait = lambda _seconds: False
+
+        # Host unreachable twice, then comes back online.
+        reachability = iter([False, False, True])
+        with patch.object(sys, "platform", "linux"), \
+                patch.dict(os.environ, {"MS_SSO_RECONNECT_MAX_ATTEMPTS": "0", "MS_SSO_RECONNECT_DELAY_SECONDS": "5"}), \
+                patch.object(worker_mod, "_vpn_host_reachable", side_effect=lambda _host: next(reachability)):
+            worker.run()
+
+        self.assertIn("Waiting for network to return before reconnecting...", progress)
+        self.assertEqual(backend.do_saml_auth.call_count, 2)
+        # Short flag cookie "1" must not corrupt digits in messages.
+        self.assertEqual(worker._safe_error("Reconnecting in 10s"), "Reconnecting in 10s")
+        self.assertNotIn("long-secret-cookie", worker._safe_error("leaked long-secret-cookie"))
+
+    def test_worker_monitor_existing_supervises_running_tunnel_and_reconnects_on_drop(self):
+        from vpn_ui.worker import VPNConnectWorker
+
+        backend = Mock()
+        backend.get_config.return_value = ("FHNW", "vpn.fhnw.ch", "anyconnect", "alice", "fixture-password", "")
+        backend.get_connection.return_value = {"auto_reconnect": True}
+        backend.get_stored_cookies.return_value = None
+        backend.uses_helper_daemon.return_value = True
+        backend.ensure_helper_available.return_value = None
+        backend.do_saml_auth.return_value = {"webvpn": "renewed-token"}
+        backend.connect_vpn.return_value = True
+        # Existing tunnel stays up once, then drops; reconnected tunnel stays up until cancelled.
+        connected_events = []
+        worker = VPNConnectWorker(backend, "FHNW", monitor_existing=True)
+        worker.connected.connect(lambda n: (connected_events.append(n), worker.cancel()))
+        worker._cancelled.wait = lambda _seconds: worker._cancelled.is_set()
+        backend.is_connected.side_effect = [True, False, True]
+
+        with patch.object(sys, "platform", "linux"), \
+                patch.dict(os.environ, {"MS_SSO_RECONNECT_MAX_ATTEMPTS": "0", "MS_SSO_RECONNECT_DELAY_SECONDS": "0"}):
+            worker.run()
+
+        backend.do_saml_auth.assert_called_once()
+        backend.connect_vpn.assert_called_once()
+        self.assertEqual(connected_events, ["FHNW"])
+
 
 class CiscoAnyConnectAuthTests(unittest.TestCase):
     def test_anyconnect_start_url_preserves_custom_tunnel_group_and_defaults_safely(self):

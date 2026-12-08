@@ -20,6 +20,7 @@ import socket
 import struct
 import subprocess
 import sys
+import time
 import uuid
 from typing import Optional
 
@@ -132,12 +133,14 @@ class LinuxVPNDaemon(BaseVPNDaemon):
     CONNECT_TIMEOUT = CONNECT_TIMEOUT
     DISCONNECT_TIMEOUT = 15
     POLL_INTERVAL = 0.15
+    DEAD_TUNNEL_GRACE_SECONDS = 15.0
     STARTUP_LABEL = "Linux VPN helper"
 
     def __init__(self) -> None:
         super().__init__()
         self._interface: Optional[str] = None
         self._owner_uid: Optional[int] = None
+        self._tunnel_lost_since: Optional[float] = None
 
     def _find_openconnect(self) -> Optional[str]:
         return find_openconnect()
@@ -205,6 +208,27 @@ class LinuxVPNDaemon(BaseVPNDaemon):
         super()._clear_owned_state()
         self._interface = None
         self._owner_uid = None
+        self._tunnel_lost_since = None
+
+    async def _watch_tick_failed(self, process: subprocess.Popen) -> bool:
+        if self._connecting or not self._interface:
+            self._tunnel_lost_since = None
+            return False
+        if await asyncio.to_thread(_tunnel_ready, self._interface):
+            self._tunnel_lost_since = None
+            return False
+        now = time.monotonic()
+        if self._tunnel_lost_since is None:
+            self._tunnel_lost_since = now
+            return False
+        if now - self._tunnel_lost_since >= self.DEAD_TUNNEL_GRACE_SECONDS:
+            print(
+                f"[Daemon] Linux tunnel interface {self._interface} stayed down "
+                f"for {self.DEAD_TUNNEL_GRACE_SECONDS:.0f}s; stopping stale OpenConnect process",
+                flush=True,
+            )
+            return True
+        return False
 
     def _authorize_disconnect(self, caller_uid: Optional[int]) -> Optional[dict]:
         if (
@@ -226,9 +250,10 @@ class LinuxVPNDaemon(BaseVPNDaemon):
         return signal.SIGTERM if force else signal.SIGINT
 
     async def _active_status(self, process: subprocess.Popen) -> dict:
-        connected = not self._connecting and bool(
-            self._interface and await asyncio.to_thread(_tunnel_ready, self._interface)
-        )
+        # Report connected while our owned OpenConnect process is established;
+        # if the tun interface disappears permanently, _watch_tick_failed stops
+        # the stale child cleanly so reconnect never collides with already_connected.
+        connected = not self._connecting
         return {
             "connected": connected,
             "connecting": self._connecting,

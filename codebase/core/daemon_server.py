@@ -451,6 +451,8 @@ class BaseVPNDaemon:
                     "retryable": False,
                     "error_code": "already_connected",
                 }
+            if self._openconnect_proc is not None:
+                await self._on_process_exited()
             pre_error = await self._before_spawn(env, connect_ctx)
             if pre_error is not None:
                 return pre_error
@@ -638,6 +640,12 @@ class BaseVPNDaemon:
     async def _handle_status(self, params: dict) -> dict:
         if self._openconnect_proc and self._openconnect_proc.poll() is None:
             return await self._active_status(self._openconnect_proc)
+        if self._openconnect_proc is not None:
+            # Ensure route/DNS cleanup completes before reporting disconnected
+            # so a reconnecting client never hits stale reject routes or DNS.
+            async with self._lifecycle_lock:
+                if self._openconnect_proc is not None and self._openconnect_proc.poll() is not None:
+                    await self._on_process_exited()
         return self._inactive_status()
 
     def _signal_handler(self, signum, frame=None) -> None:

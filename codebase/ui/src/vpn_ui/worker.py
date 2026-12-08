@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import socket
 import sys
 import threading
 import time
@@ -66,6 +67,46 @@ def _bounded_env(name, default, lower, upper):
         return default
 
 
+_OFFLINE_ERROR_MARKERS = (
+    "err_address_invalid",
+    "err_internet_disconnected",
+    "err_name_not_resolved",
+    "err_network_changed",
+    "err_network_io_suspended",
+    "err_address_unreachable",
+    "temporary failure in name resolution",
+    "nodename nor servname",
+    "network is unreachable",
+    "no route to host",
+)
+
+
+def _is_offline_error(message: str) -> bool:
+    text = str(message or "").lower()
+    return any(marker in text for marker in _OFFLINE_ERROR_MARKERS)
+
+
+def _vpn_host_from_address(address: str) -> Optional[str]:
+    text = (address or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = urlsplit(text if "://" in text else f"https://{text}")
+        return parsed.hostname
+    except ValueError:
+        return None
+
+
+def _vpn_host_reachable(host: Optional[str]) -> bool:
+    if not host:
+        return True
+    try:
+        socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+        return True
+    except OSError:
+        return False
+
+
 def _uses_helper_daemon(backend) -> bool:
     """Return True when the backend uses the non-blocking privileged helper daemon."""
     if sys.platform == "darwin":
@@ -83,7 +124,8 @@ class VPNConnectWorker(QObject):
     error = pyqtSignal(str)
 
     def __init__(self, backend, connection_name, visible=False, debug=False,
-                 no_cache=False, no_dtls=False, single_attempt=False):
+                 no_cache=False, no_dtls=False, single_attempt=False,
+                 monitor_existing=False):
         super().__init__()
         self.backend = backend
         self.connection_name = connection_name
@@ -92,6 +134,7 @@ class VPNConnectWorker(QObject):
         self.no_cache = no_cache
         self.no_dtls = no_dtls
         self.single_attempt = single_attempt
+        self.monitor_existing = monitor_existing
         self._cancelled = threading.Event()
         self._cancel_force = False
         self._diagnostic_secrets = set()
@@ -101,8 +144,12 @@ class VPNConnectWorker(QObject):
 
     def _remember_cookie_secrets(self, cookies):
         if isinstance(cookies, dict):
-            self._diagnostic_secrets.update(value for value in cookies.values()
-                                            if isinstance(value, str) and value)
+            # Skip short non-secret flag cookies (e.g. Cisco's webvpnlogin=1)
+            # so digits in progress messages like "in 10s" are not redacted.
+            self._diagnostic_secrets.update(
+                value for value in cookies.values()
+                if isinstance(value, str) and len(value.strip()) >= 4
+            )
 
     def cancel(self, force=False):
         self._cancel_force = force
@@ -178,21 +225,58 @@ class VPNConnectWorker(QObject):
         attempt = 0
         last_connection_error = None
         first_auth_failure = None
+        offline_failure = False
+        vpn_host = _vpn_host_from_address(address)
         self._connected_at = None
         use_helper = _uses_helper_daemon(self.backend)
+        if self.monitor_existing and use_helper:
+            self._connected_at = time.monotonic()
+            while (self.backend.is_connected(require_helper=True)
+                   and not self._cancelled.wait(1)):
+                pass
+            if self._cancelled.is_set():
+                self.finished.emit(False, "Disconnected")
+                return
+            self.backend.clear_stored_cookies(name)
+            cached = None
+            if not auto_reconnect:
+                self.finished.emit(False, "Disconnected")
+                return
+            self.progress.emit(f"Connection lost or expired. Reconnecting in {delay}s...")
+            if self._cancelled.wait(delay):
+                self.finished.emit(False, "Cancelled")
+                return
         while not attempts or attempt < attempts:
             if self._cancelled.is_set():
                 break
             if attempt:
-                wait = min(300, delay * (2 ** min(attempt - 1, 10)))
-                budget = f"/{attempts}" if attempts else ""
-                message = f"Connection lost or expired. Reconnecting ({attempt + 1}{budget}) in {wait}s..."
-                retry_failure = first_auth_failure or last_connection_error
-                if retry_failure:
-                    message += f" {retry_failure}"
-                self.progress.emit(self._safe_error(message))
-                if self._cancelled.wait(wait):
-                    break
+                if offline_failure and auto_reconnect and not attempts:
+                    # Wait lightly for DNS/network recovery after sleep/wake or outage
+                    # instead of launching Chromium while offline or sleeping 300s after Wi-Fi returns.
+                    if self._cancelled.wait(min(delay, 5)):
+                        break
+                    announced_wait = False
+                    while not self._cancelled.is_set() and not _vpn_host_reachable(vpn_host):
+                        if not announced_wait:
+                            self.progress.emit("Waiting for network to return before reconnecting...")
+                            announced_wait = True
+                        if self._cancelled.wait(2):
+                            break
+                    if self._cancelled.is_set():
+                        break
+                    if announced_wait and self._cancelled.wait(1):
+                        break
+                    offline_failure = False
+                else:
+                    wait = min(300, delay * (2 ** min(attempt - 1, 10)))
+                    budget = f"/{attempts}" if attempts else ""
+                    message = f"Connection lost or expired. Reconnecting ({attempt + 1}{budget}) in {wait}s..."
+                    retry_failure = first_auth_failure or last_connection_error
+                    if retry_failure:
+                        message += f" {retry_failure}"
+                    self.progress.emit(self._safe_error(message))
+                    if self._cancelled.wait(wait):
+                        break
             candidates = [cached, None] if cached else [None]
             cached = None
             for candidate in candidates:
@@ -224,11 +308,13 @@ class VPNConnectWorker(QObject):
                         # A credential may already have been dispatched.
                         raise
                     except Exception as exc:
+                        offline_failure = _is_offline_error(str(exc))
                         message = self._safe_error(f"Sign-in unavailable: {exc}")
                         if first_auth_failure is None:
                             first_auth_failure = message
                         self.progress.emit(message)
                         break
+                    offline_failure = False
                     group = None
                     if self._cancelled.is_set():
                         break

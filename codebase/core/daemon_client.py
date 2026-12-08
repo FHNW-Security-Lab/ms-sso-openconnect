@@ -49,6 +49,7 @@ RETRYABLE_ERROR_CODES = frozenset({
     "openconnect_exit",
     "openconnect_timeout",
     "disconnect_in_progress",
+    "network_setup_failed",
 })
 
 

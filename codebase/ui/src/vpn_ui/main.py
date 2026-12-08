@@ -155,9 +155,37 @@ class VPNApplication:
                 else:
                     # Connected externally (via CLI), can't determine the name
                     self.tray.set_status(STATUS_CONNECTED, "Unknown")
+            if self._current_connection:
+                self._attach_existing_supervisor(self._current_connection)
         else:
             # Not connected - clear any stale state
             self.backend.clear_active_connection()
+
+    def _attach_existing_supervisor(self, connection_name: str) -> None:
+        """Supervise an already-active helper tunnel so it auto-reconnects if it drops."""
+        probe = getattr(self.backend, "uses_helper_daemon", None)
+        if not (callable(probe) and probe() is True):
+            return
+        profile = self.backend.get_connection(connection_name)
+        if not profile or not profile.get("auto_reconnect", True):
+            return
+        self.tray.set_managed(True)
+        self._worker_thread = create_connect_thread(
+            self.backend,
+            connection_name,
+            visible=False,
+            debug=False,
+            no_cache=False,
+            no_dtls=False,
+            single_attempt=False,
+            monitor_existing=True,
+        )
+        self._worker_thread.connected.connect(self._on_connected)
+        self._worker_thread.number_match.connect(self._on_number_match)
+        self._worker_thread.progress.connect(self._on_progress)
+        self._worker_thread.finished.connect(self._on_connect_finished)
+        self._worker_thread.error.connect(self._on_error)
+        self._worker_thread.start()
 
     def run(self) -> int:
         """Run the application.
@@ -326,7 +354,7 @@ class VPNApplication:
             return
         message = sanitize_failure(message)
         if not self._disconnecting:
-            if message.startswith(("Connection lost", "Authenticating", "Establishing")):
+            if message.startswith(("Connection lost", "Waiting for network", "Authenticating", "Establishing")):
                 self.tray.set_status(STATUS_CONNECTING, self._current_connection)
             self.tray.set_progress(message)
         print(f"[Progress] {message}")
