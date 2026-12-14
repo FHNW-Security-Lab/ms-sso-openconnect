@@ -55,7 +55,7 @@ class DaemonConnectionTests(unittest.IsolatedAsyncioTestCase):
         self.network = {}
         for name, value in [('new_session', 'a' * 32), ('bind_session', None),
                             ('session_ready', True), ('session_failure', None),
-                            ('cleanup_session', None)]:
+                            ('cleanup_session', None), ('ensure_network_restored', None)]:
             patcher = patch.object(daemon_module.network_policy, name, return_value=value)
             self.network[name] = patcher.start()
             self.addCleanup(patcher.stop)
@@ -317,6 +317,31 @@ class DaemonConnectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['error_code'], 'disconnect_in_progress')
         self.assertIs(self.daemon._openconnect_proc, process)
         self.assertEqual(process.signals, [signal.SIGTERM])
+
+    async def test_force_disconnect_timeout_escalates_to_sigkill_and_restores_network(self):
+        process = Process()
+        self.daemon._openconnect_proc = process
+        self.daemon._network_session = 'a' * 32
+
+        def send_sig(signum):
+            process.signals.append(signum)
+            if signum == signal.SIGKILL:
+                process.exit_status = -9
+
+        def wait_proc(timeout=None):
+            if process.exit_status is None:
+                raise subprocess.TimeoutExpired('openconnect', timeout)
+            return process.exit_status
+
+        process.send_signal = send_sig
+        process.wait = wait_proc
+        result = await self.daemon._dispatch('disconnect', {'force': True})
+        self.assertTrue(result['success'])
+        self.assertEqual(process.signals, [signal.SIGTERM, signal.SIGKILL])
+        self.assertIsNone(self.daemon._openconnect_proc)
+        self.assertIsNone(self.daemon._network_session)
+        self.network['cleanup_session'].assert_called_once_with('a' * 32)
+        self.network['ensure_network_restored'].assert_called_once()
 
 
 class DaemonSocketTests(unittest.IsolatedAsyncioTestCase):

@@ -283,13 +283,24 @@ class VPNDaemon(BaseVPNDaemon):
         except network_policy.NetworkPolicyError:
             return True
 
+    def _allow_force_kill_after_timeout(self) -> bool:
+        return True
+
+    async def _ensure_network_restored(self) -> None:
+        try:
+            await asyncio.to_thread(network_policy.ensure_network_restored)
+        except network_policy.NetworkPolicyError:
+            pass
+
     async def _on_process_exited(self) -> None:
         self._clear_owned_state()
-        await self._cleanup_network()
+        if await self._cleanup_network():
+            await self._ensure_network_restored()
 
     async def _cleanup_after_stop(self) -> Optional[dict]:
         if not await self._cleanup_network():
             return self._network_error("network_cleanup_failed")
+        await self._ensure_network_restored()
         return None
 
     async def _cleanup_stale_state(self) -> None:

@@ -323,6 +323,9 @@ class BaseVPNDaemon:
     def _disconnect_signal(self, force: bool) -> int:
         return signal.SIGTERM
 
+    def _allow_force_kill_after_timeout(self) -> bool:
+        return False
+
     async def _cleanup_after_stop(self) -> Optional[dict]:
         return None
 
@@ -641,13 +644,31 @@ class BaseVPNDaemon:
                 process.send_signal(self._disconnect_signal(force))
                 await asyncio.to_thread(process.wait, timeout=self.DISCONNECT_TIMEOUT)
             except subprocess.TimeoutExpired:
-                # Keep ownership; SIGKILL would bypass route/DNS cleanup.
-                return {
-                    "success": False,
-                    "retryable": True,
-                    "error_code": "disconnect_in_progress",
-                    "message": "VPN is still disconnecting; try again shortly",
-                }
+                if force and self._allow_force_kill_after_timeout():
+                    try:
+                        process.send_signal(signal.SIGKILL)
+                        await asyncio.to_thread(process.wait, timeout=3)
+                        print(
+                            "[Daemon] OpenConnect did not exit on SIGTERM; "
+                            "forced SIGKILL and running network cleanup",
+                            flush=True,
+                        )
+                    except (subprocess.TimeoutExpired, ProcessLookupError, OSError):
+                        if process.poll() is None:
+                            return {
+                                "success": False,
+                                "retryable": True,
+                                "error_code": "disconnect_in_progress",
+                                "message": "VPN is still disconnecting; try again shortly",
+                            }
+                else:
+                    # Keep ownership; SIGKILL would bypass route/DNS cleanup.
+                    return {
+                        "success": False,
+                        "retryable": True,
+                        "error_code": "disconnect_in_progress",
+                        "message": "VPN is still disconnecting; try again shortly",
+                    }
             except ProcessLookupError:
                 pass
         self._clear_owned_state()

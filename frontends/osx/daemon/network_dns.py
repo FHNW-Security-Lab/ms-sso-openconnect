@@ -289,3 +289,109 @@ def remove_dns(key: str, config: Mapping, runner=subprocess.run) -> None:
     _run(f"remove {key}\n", runner)
     if _read_dns(key, runner) is not None:
         raise NetworkDNSError("macOS VPN DNS settings did not clear")
+
+
+def _parse_flat_scutil_dict(output: str) -> dict[str, str]:
+    """Extract simple top-level scalar fields from `scutil` `show` output."""
+    text = output.strip()
+    if not text or text == "No such key":
+        return {}
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "<dictionary> {" or lines[-1].strip() != "}":
+        return {}
+    fields: dict[str, str] = {}
+    depth = 0
+    for line in lines[1:-1]:
+        stripped = line.strip()
+        if depth == 0:
+            match = re.fullmatch(r"([A-Za-z0-9_]+)\s*:\s*(.*)", stripped)
+            if match:
+                name, value = match.groups()
+                if value.endswith("{"):
+                    depth += 1
+                else:
+                    fields[name] = value
+                continue
+        if stripped.endswith("{"):
+            depth += 1
+        elif stripped == "}" and depth > 0:
+            depth -= 1
+    return fields
+
+
+def read_global_router(version: int = 4, runner=subprocess.run) -> tuple[str, str] | None:
+    """Return macOS SystemConfiguration's active physical (router, interface) pair."""
+    if version not in (4, 6):
+        return None
+    family = "IPv6" if version == 6 else "IPv4"
+    try:
+        global_fields = _parse_flat_scutil_dict(
+            _run(f"show State:/Network/Global/{family}\n", runner)
+        )
+    except NetworkDNSError:
+        return None
+    if not global_fields:
+        return None
+    iface = global_fields.get("PrimaryInterface", "").strip()
+    if not iface or not re.fullmatch(r"[A-Za-z0-9._-]+", iface):
+        return None
+    if iface.startswith(("lo", "utun", "tun", "ppp", "ipsec")):
+        return None
+    router = global_fields.get("Router", "").strip()
+    if not router:
+        service = global_fields.get("PrimaryService", "").strip()
+        if service and re.fullmatch(r"[A-Za-z0-9._-]+", service):
+            try:
+                svc_fields = _parse_flat_scutil_dict(
+                    _run(f"show State:/Network/Service/{service}/{family}\n", runner)
+                )
+                router = svc_fields.get("Router", "").strip()
+            except NetworkDNSError:
+                return None
+    if not router:
+        return None
+    router_addr = router.split("%", 1)[0]
+    try:
+        parsed = ipaddress.ip_address(router_addr)
+    except ValueError:
+        return None
+    if parsed.version != version or parsed.is_unspecified or parsed.is_loopback or parsed.is_multicast:
+        return None
+    if version == 6 and parsed.is_link_local and "%" not in router:
+        router = f"{parsed}%{iface}"
+    else:
+        router = str(parsed) if "%" not in router else router
+    return router, iface
+
+
+def cleanup_orphaned_dns(active_keys=(), runner=subprocess.run) -> int:
+    """Remove orphaned ms-sso-openconnect DNS keys not owned by any active session."""
+    keep = set(active_keys)
+    pattern = re.escape(DNS_KEY_PREFIX) + r".*/DNS"
+    try:
+        output = _run(f"list {pattern}\n", runner)
+    except NetworkDNSError:
+        return 0
+    removed = 0
+    for line in output.splitlines():
+        match = re.search(r"=\s*(\S+)\s*$", line)
+        if not match:
+            continue
+        key = match.group(1)
+        if not _KEY_PATTERN.fullmatch(key) or key in keep:
+            continue
+        try:
+            _run(f"remove {key}\n", runner)
+            removed += 1
+        except NetworkDNSError:
+            pass
+    return removed
+
+
+def flush_dns_cache(runner=subprocess.run) -> None:
+    """Best-effort flush of macOS directory/DNS cache after removing VPN DNS."""
+    try:
+        runner(["/usr/bin/dscacheutil", "-flushcache"], capture_output=True, text=True,
+               timeout=3, check=False)
+    except (OSError, subprocess.SubprocessError):
+        pass

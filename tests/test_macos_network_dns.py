@@ -67,6 +67,14 @@ class MemoryScutil:
                 self.store.pop(tokens[1], None)
             elif tokens[0] == "show":
                 output = self.show(self.store.get(tokens[1]))
+            elif tokens[0] == "list":
+                import re
+                pattern = re.compile(tokens[1])
+                matched = [k for k in sorted(self.store) if pattern.fullmatch(k)]
+                if matched:
+                    output = "\n".join(f"  subKey [{i}] = {k}" for i, k in enumerate(matched)) + "\n"
+                else:
+                    output = "  no keys.\n"
         return SimpleNamespace(returncode=self.returncode, stderr=self.stderr, stdout=output)
 
 
@@ -259,6 +267,54 @@ class DNSStoreTests(unittest.TestCase):
             with self.assertRaises(dns.NetworkDNSError):
                 dns.apply_dns(KEY, bad, self.runner)
         self.assertEqual(self.runner.calls, [])
+
+    def test_read_global_router_supports_direct_service_fallback_and_ignores_tunnels(self):
+        self.runner.store["State:/Network/Global/IPv4"] = {
+            "PrimaryInterface": "en0",
+            "PrimaryService": "SVC-1",
+            "Router": "10.223.11.1",
+        }
+        self.assertEqual(dns.read_global_router(4, self.runner), ("10.223.11.1", "en0"))
+
+        # Fallback to State:/Network/Service/<PrimaryService>/IPv4 when Global lacks Router
+        self.runner.store["State:/Network/Global/IPv4"] = {
+            "PrimaryInterface": "en0",
+            "PrimaryService": "SVC-1",
+        }
+        self.runner.store["State:/Network/Service/SVC-1/IPv4"] = {"Router": "192.168.178.1"}
+        self.assertEqual(dns.read_global_router(4, self.runner), ("192.168.178.1", "en0"))
+
+        # IPv6 link-local router gets interface scope appended
+        self.runner.store["State:/Network/Global/IPv6"] = {
+            "PrimaryInterface": "en0",
+            "Router": "fe80::1",
+        }
+        self.assertEqual(dns.read_global_router(6, self.runner), ("fe80::1%en0", "en0"))
+
+        # Tunnel primary interfaces are ignored
+        self.runner.store["State:/Network/Global/IPv4"] = {
+            "PrimaryInterface": "utun3",
+            "Router": "10.0.0.1",
+        }
+        self.assertIsNone(dns.read_global_router(4, self.runner))
+
+    def test_cleanup_orphaned_dns_removes_only_unowned_ms_sso_keys_and_flushes_safely(self):
+        orphan = dns.DNS_KEY_PREFIX + "2" * 32 + "/DNS"
+        unrelated = "State:/Network/Service/CE9F0F47/DNS"
+        self.runner.store[KEY] = self.config
+        self.runner.store[orphan] = self.config
+        self.runner.store[unrelated] = {"ServerAddresses": ["10.51.2.232"]}
+        removed = dns.cleanup_orphaned_dns(active_keys={KEY}, runner=self.runner)
+        self.assertEqual(removed, 1)
+        self.assertIn(KEY, self.runner.store)
+        self.assertNotIn(orphan, self.runner.store)
+        self.assertIn(unrelated, self.runner.store)
+
+        calls = []
+        dns.flush_dns_cache(runner=lambda argv, **kw: calls.append(argv) or SimpleNamespace(returncode=0))
+        self.assertEqual(calls, [["/usr/bin/dscacheutil", "-flushcache"]])
+        # Never raises on command failure
+        dns.flush_dns_cache(runner=lambda argv, **kw: (_ for _ in ()).throw(OSError("unavailable")))
 
 
 if __name__ == "__main__":

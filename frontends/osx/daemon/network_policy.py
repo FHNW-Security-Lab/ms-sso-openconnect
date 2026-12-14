@@ -24,6 +24,7 @@ import network_dns
 
 
 STATE_DIR = Path("/var/run/ms-sso-openconnect/network")
+VPNC_RUN_DIR = Path("/var/run/vpnc")
 SESSION_ENV = "MS_SSO_NETWORK_SESSION"
 BASE_SCRIPTS = ("/opt/homebrew/etc/vpnc/vpnc-script",
                 "/usr/local/etc/vpnc/vpnc-script", "/etc/vpnc/vpnc-script")
@@ -506,25 +507,32 @@ def _ensure_tunnel_fallback_routes(state, env, version):
 
 def _remove_tunnel_routes(state, version=None):
     tunnel_routes = state.get("tunnel_routes") or []
+    first_error = None
     for record in list(tunnel_routes):
         if version is not None and record.get("version") != version:
             continue
-        rec_version = record["version"]
-        prefix = record["prefix"]
-        interface = record["interface"]
-        allowed = IPV6_TUNNEL_PREFIXES if rec_version == 6 else IPV4_TUNNEL_PREFIXES
-        if prefix not in allowed:
-            raise NetworkPolicyError("VPN tunnel route journal is invalid")
-        existing = _exact_route(prefix, rec_version)
-        if existing and existing["prefix"] == prefix:
-            if not _tunnel_route_matches(existing, prefix, interface):
-                raise NetworkPolicyError("VPN tunnel route ownership changed; preserving the route")
-            flag = "-inet6" if rec_version == 6 else "-inet"
-            result = _run([ROUTE, "-n", "delete", flag, "-net", prefix, "-interface", interface])
-            if result.returncode or _tunnel_route_matches(_exact_route(prefix, rec_version), prefix, interface):
-                raise NetworkPolicyError("VPN tunnel routes could not be removed")
-        tunnel_routes.remove(record)
-        _save(state)
+        try:
+            rec_version = record["version"]
+            prefix = record["prefix"]
+            interface = record["interface"]
+            allowed = IPV6_TUNNEL_PREFIXES if rec_version == 6 else IPV4_TUNNEL_PREFIXES
+            if prefix not in allowed:
+                raise NetworkPolicyError("VPN tunnel route journal is invalid")
+            existing = _exact_route(prefix, rec_version)
+            if existing and existing["prefix"] == prefix:
+                if not _tunnel_route_matches(existing, prefix, interface):
+                    raise NetworkPolicyError("VPN tunnel route ownership changed; preserving the route")
+                flag = "-inet6" if rec_version == 6 else "-inet"
+                result = _run([ROUTE, "-n", "delete", flag, "-net", prefix, "-interface", interface])
+                if result.returncode or _tunnel_route_matches(_exact_route(prefix, rec_version), prefix, interface):
+                    raise NetworkPolicyError("VPN tunnel routes could not be removed")
+            tunnel_routes.remove(record)
+            _save(state)
+        except NetworkPolicyError as exc:
+            if first_error is None:
+                first_error = exc
+    if first_error is not None:
+        raise first_error
 
 
 def _ensure_guard(state, prefix):
@@ -544,18 +552,25 @@ def _ensure_guard(state, prefix):
 
 
 def _remove_guards(state):
+    first_error = None
     for prefix in list(state["routes"]):
-        if prefix not in GUARD_PREFIXES:
-            raise NetworkPolicyError("VPN route journal is invalid")
-        existing = _exact_guard_route(prefix)
-        if existing and existing["prefix"] == prefix:
-            if not _guard_matches(existing, prefix):
-                raise NetworkPolicyError("VPN route ownership changed; preserving the route")
-            result = _run([ROUTE, "-n", "delete", "-inet6", "-net", prefix, "::1"])
-            if result.returncode or _guard_matches(_exact_guard_route(prefix), prefix):
-                raise NetworkPolicyError("VPN IPv6 protection could not be removed")
-        state["routes"].remove(prefix)
-        _save(state)
+        try:
+            if prefix not in GUARD_PREFIXES:
+                raise NetworkPolicyError("VPN route journal is invalid")
+            existing = _exact_guard_route(prefix)
+            if existing and existing["prefix"] == prefix:
+                if not _guard_matches(existing, prefix):
+                    raise NetworkPolicyError("VPN route ownership changed; preserving the route")
+                result = _run([ROUTE, "-n", "delete", "-inet6", "-net", prefix, "::1"])
+                if result.returncode or _guard_matches(_exact_guard_route(prefix), prefix):
+                    raise NetworkPolicyError("VPN IPv6 protection could not be removed")
+            state["routes"].remove(prefix)
+            _save(state)
+        except NetworkPolicyError as exc:
+            if first_error is None:
+                first_error = exc
+    if first_error is not None:
+        raise first_error
 
 
 def _verify_tunnel_routes(env, version):
@@ -690,7 +705,7 @@ def _record_vpnc_gateway_route(state, env):
 
 
 def _remove_stale_vpnc_gateway_route(state, *, only_if_stale=True):
-    """Remove a vpnc-script VPNGATEWAY host route left behind after Wi-Fi/network roaming."""
+    """Remove a vpnc-script VPNGATEWAY host route left behind after roaming or disconnect."""
     record = state.get("vpnc_gateway_route")
     if not record:
         return
@@ -708,13 +723,143 @@ def _remove_stale_vpnc_gateway_route(state, *, only_if_stale=True):
         state["vpnc_gateway_route"] = None
         _save(state)
         return
-    if only_if_stale and not _is_stale_gateway(record["gateway"], version, tundev):
-        return
+    stale = _is_stale_gateway(record["gateway"], version, tundev)
+    if not stale:
+        if only_if_stale or version != 4:
+            return
+        physical = _physical_default_gateway(4, tundev)
+        # On IPv4 disconnect, remove a redundant /32 pointing to the current default
+        # gateway (or when offline) so it cannot become stale on the next network change,
+        # while preserving custom static host routes via an active secondary router.
+        if physical is not None and physical[0] != record["gateway"]:
+            return
     flag = "-inet6" if version == 6 else "-inet"
     result = _run([ROUTE, "-n", "delete", flag, "-host", record["address"], record["gateway"]])
     if result.returncode == 0:
         state["vpnc_gateway_route"] = None
         _save(state)
+
+
+def _vpnc_default_route_file(vpn_pid, version):
+    name = f"defaultroute_ipv6.{vpn_pid}" if version == 6 else f"defaultroute.{vpn_pid}"
+    return VPNC_RUN_DIR / name
+
+
+def _sanitize_vpnc_default_route_files(state):
+    """Prevent upstream vpnc-script from deleting a working roamed default route.
+
+    When macOS roams to a new Wi-Fi/Ethernet network while VPN is active,
+    vpnc-script's reset_ipv4_default_route() runs `route delete default $(get_default_gw)`
+    (deleting the NEW working router!) followed by `route add default <old_saved_gw>`
+    (which fails off-subnet, leaving zero default route). Unlinking a stale saved
+    gateway file before disconnect keeps the working physical default route intact.
+    """
+    env = state.get("env") or {}
+    raw_pid = env.get("VPNPID") or state.get("vpn_pid")
+    if raw_pid is None or not str(raw_pid).isdigit():
+        return
+    vpn_pid = int(raw_pid)
+    tundev = env.get("TUNDEV", "")
+    for version in (4, 6):
+        path = _vpnc_default_route_file(vpn_pid, version)
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        except OSError:
+            continue
+        try:
+            with os.fdopen(fd, "r", encoding="utf-8", errors="ignore") as stream:
+                saved_gw = stream.read(256).strip()
+        except OSError:
+            continue
+        if not saved_gw:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+            continue
+        try:
+            physical = _physical_default_gateway(version, tundev)
+            if physical and _is_stale_gateway(saved_gw, version, tundev):
+                path.unlink()
+        except (NetworkPolicyError, OSError):
+            pass
+
+
+def _restore_physical_default_route(state, *, versions=None, force_check=False):
+    """Ensure a working physical default route exists after VPN teardown."""
+    env = state.get("env") or {}
+    tundev = env.get("TUNDEV", "")
+    if versions is None:
+        versions = (4, 6) if force_check else tuple(v for v in (4, 6) if _full_tunnel(env, v))
+    for version in versions:
+        default_prefix = "::/0" if version == 6 else "0.0.0.0/0"
+        flag = "-inet6" if version == 6 else "-inet"
+        tun_ip = env.get("INTERNAL_IP6_ADDRESS" if version == 6 else "INTERNAL_IP4_ADDRESS", "")
+        try:
+            existing = _exact_route(default_prefix, version)
+        except NetworkPolicyError:
+            continue
+        if existing:
+            iface = existing.get("interface", "")
+            gw = existing.get("gateway", "")
+            is_our_tunnel = bool((tundev and iface == tundev) or (tun_ip and gw == tun_ip))
+            is_other_tunnel = bool(
+                not is_our_tunnel and iface.startswith(("lo", "utun", "tun", "ppp", "ipsec"))
+            )
+            if is_other_tunnel:
+                # Never interfere with an unrelated active VPN tunnel.
+                continue
+            should_delete = is_our_tunnel
+            if not should_delete:
+                try:
+                    should_delete = _is_stale_gateway(gw, version, tundev)
+                except NetworkPolicyError:
+                    should_delete = False
+            if should_delete:
+                try:
+                    if gw and not gw.startswith("link#"):
+                        _run([ROUTE, "-n", "delete", flag, "default", gw])
+                    elif iface:
+                        _run([ROUTE, "-n", "delete", flag, "default", "-interface", iface])
+                except NetworkPolicyError:
+                    pass
+        try:
+            physical = _physical_default_gateway(version, tundev)
+            if physical and not _is_stale_gateway(physical[0], version, tundev):
+                continue
+        except NetworkPolicyError:
+            continue
+        router_info = network_dns.read_global_router(version)
+        if not router_info:
+            continue
+        router, iface = router_info
+        if version == 4:
+            try:
+                gw_route = _route_lookup(router, 4)
+            except NetworkPolicyError:
+                continue
+            if (
+                not gw_route
+                or gw_route["interface"] != iface
+                or "GATEWAY" in gw_route["flags"]
+                or gw_route.get("prefix") == "0.0.0.0/0"
+            ):
+                continue
+        try:
+            result = _run([ROUTE, "-n", "add", flag, "default", router])
+            if result.returncode == 0:
+                print(
+                    f"[NetworkPolicy] Restored IPv{version} default route via {iface}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        except NetworkPolicyError:
+            pass
+
+
+def _run_base_disconnect(state, env=None):
+    _sanitize_vpnc_default_route_files(state)
+    _base_script(env or state["env"], reason="disconnect")
 
 
 @_public
@@ -752,14 +897,31 @@ def prune_orphaned_host_route(address):
 
 
 def _cleanup_owned(state):
+    first_error = None
+    dns_removed = False
     if state["dns"]:
-        network_dns.remove_dns(state["dns"]["key"], state["dns"]["config"])
-        state["dns"] = None
-        _save(state)
-    _remove_guards(state)
-    _remove_tunnel_routes(state)
-    _remove_outer_gateway_route(state)
-    _remove_stale_vpnc_gateway_route(state, only_if_stale=True)
+        try:
+            network_dns.remove_dns(state["dns"]["key"], state["dns"]["config"])
+            state["dns"] = None
+            _save(state)
+            dns_removed = True
+        except (NetworkPolicyError, network_dns.NetworkDNSError) as exc:
+            first_error = exc
+    for step in (
+        lambda: _remove_guards(state),
+        lambda: _remove_tunnel_routes(state),
+        lambda: _remove_outer_gateway_route(state),
+        lambda: _remove_stale_vpnc_gateway_route(state, only_if_stale=False),
+    ):
+        try:
+            step()
+        except (NetworkPolicyError, network_dns.NetworkDNSError) as exc:
+            if first_error is None:
+                first_error = exc
+    if dns_removed:
+        network_dns.flush_dns_cache()
+    if first_error is not None:
+        raise first_error
 
 
 @_public
@@ -770,8 +932,45 @@ def cleanup_session(token):
             return
         if _vpn_process_matches(state):
             raise NetworkPolicyError("VPN process is still running; retaining network protection")
-        _cleanup_owned(state)
+        if state.get("status") != "closed" and state.get("env"):
+            try:
+                _run_base_disconnect(state)
+            except NetworkPolicyError:
+                pass
+        owned_error = None
+        try:
+            _cleanup_owned(state)
+        except (NetworkPolicyError, network_dns.NetworkDNSError) as exc:
+            owned_error = exc
+        _restore_physical_default_route(state)
+        if owned_error is not None:
+            raise owned_error
         (STATE_DIR / (token + ".json")).unlink()
+
+
+@_public
+def ensure_network_restored():
+    """Remove orphaned ms-sso-openconnect DNS keys and restore a missing physical default route."""
+    _state_directory()
+    active_dns_keys = set()
+    any_live = False
+    for path in STATE_DIR.glob("*.json"):
+        try:
+            token = _token(path.stem)
+            state = _load(token)
+        except NetworkPolicyError:
+            continue
+        if not state:
+            continue
+        if _vpn_process_matches(state):
+            any_live = True
+            if state.get("dns") and state["dns"].get("key"):
+                active_dns_keys.add(state["dns"]["key"])
+    removed_dns = network_dns.cleanup_orphaned_dns(active_dns_keys)
+    if removed_dns:
+        network_dns.flush_dns_cache()
+    if not any_live:
+        _restore_physical_default_route({"env": {}}, versions=(4, 6), force_check=True)
 
 
 @_public
@@ -799,6 +998,13 @@ def cleanup_stale_sessions():
             if _vpn_process_matches(state):
                 raise NetworkPolicyError("Previous VPN process is still stopping; retaining network protection")
         cleanup_session(token)
+    for lock_path in STATE_DIR.glob("*.lock"):
+        if not (STATE_DIR / (lock_path.stem + ".json")).exists():
+            try:
+                lock_path.unlink()
+            except OSError:
+                pass
+    ensure_network_restored()
 
 
 @_public
@@ -850,10 +1056,21 @@ def run_network_script():
             _bind(state, int(env["VPNPID"]))
             reason = env["reason"]
             if reason == "disconnect":
+                base_error = None
                 try:
-                    _base_script(state["env"] or env, reason="disconnect")
-                finally:
+                    _run_base_disconnect(state, state["env"] or env)
+                except NetworkPolicyError as exc:
+                    base_error = exc
+                owned_error = None
+                try:
                     _cleanup_owned(state)
+                except (NetworkPolicyError, network_dns.NetworkDNSError) as exc:
+                    owned_error = exc
+                _restore_physical_default_route(state)
+                if base_error is not None:
+                    raise base_error
+                if owned_error is not None:
+                    raise owned_error
                 state["status"] = "closed"
                 _save(state)
                 return 0

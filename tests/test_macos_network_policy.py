@@ -111,6 +111,8 @@ class NetworkPolicyTests(unittest.TestCase):
         self.addCleanup(self.stack.close)
         directory = Path(self.stack.enter_context(tempfile.TemporaryDirectory(prefix="msso-policy-test-")))
         self.state_dir = directory / "state"
+        self.vpnc_run_dir = directory / "vpnc"
+        self.vpnc_run_dir.mkdir(mode=0o700)
         self.base_script = directory / "base-script"
         self.base_script.write_text("#!/bin/sh\nexit 99\n")
         self.base_script.chmod(0o700)
@@ -119,6 +121,7 @@ class NetworkPolicyTests(unittest.TestCase):
         self.owner_alive = True
         self.child_identity = "fixture child identity"
         for name, value in (("STATE_DIR", self.state_dir),
+                            ("VPNC_RUN_DIR", self.vpnc_run_dir),
                             ("BASE_SCRIPTS", (str(self.base_script),)),
                             ("_require_root", lambda: None),
                             ("_run", self.network.run),
@@ -126,6 +129,9 @@ class NetworkPolicyTests(unittest.TestCase):
             self.stack.enter_context(patch.object(policy, name, value))
         for name in ("apply_dns", "verify_dns", "remove_dns"):
             self.stack.enter_context(patch.object(policy.network_dns, name, getattr(self.network, name)))
+        self.stack.enter_context(patch.object(policy.network_dns, "read_global_router", return_value=None))
+        self.stack.enter_context(patch.object(policy.network_dns, "cleanup_orphaned_dns", return_value=0))
+        self.stack.enter_context(patch.object(policy.network_dns, "flush_dns_cache", return_value=None))
         # Last-line protection against accidentally introducing real commands
         # or signals as this implementation evolves.
         self.stack.enter_context(patch.object(subprocess, "run", side_effect=AssertionError("Real command forbidden")))
@@ -570,6 +576,169 @@ class NetworkPolicyTests(unittest.TestCase):
             }
             self.assertFalse(policy.prune_orphaned_host_route("147.86.3.240"))
             self.assertIn("147.86.3.240/32", inet_routes)
+
+    def test_roaming_disconnect_preserves_new_default_route_and_recovers_missing_default(self):
+        # Reproduce the real Dec 14 08:55 failure:
+        # 1. Connect at home (192.168.178.1), vpnc-script writes defaultroute.424242.
+        # 2. Roam to campus (10.223.11.1); macOS DHCP sets default -> 10.223.11.1.
+        # 3. Disconnect must unlink stale defaultroute.424242 before vpnc-script runs so
+        #    vpnc-script does NOT delete 10.223.11.1, and must restore default via scutil
+        #    if a crash or unclean disconnect leaves no default route at all.
+        current_router = ["192.168.178.1"]
+        inet_routes = {
+            "0.0.0.0/0": {"prefix": "0.0.0.0/0", "gateway": "192.168.178.1", "interface": "en0",
+                          "flags": {"UP", "GATEWAY", "STATIC"}},
+        }
+        inet6_routes = {}
+        default_route_file = self.vpnc_run_dir / "defaultroute.424242"
+
+        def fake_run(argv, **kwargs):
+            if argv[0] == "/usr/sbin/netstat":
+                is6 = argv[3] == "inet6"
+                table = inet6_routes if is6 else inet_routes
+                flag_map = {"UP": "U", "GATEWAY": "G", "REJECT": "R", "STATIC": "S",
+                            "PROTO1": "1", "PROTO2": "2", "HOST": "H"}
+                rows = ["Destination Gateway Flags Netif Expire"]
+                for r in table.values():
+                    dst = "default" if r["prefix"] in {"0.0.0.0/0", "::/0"} else r["prefix"].split("/")[0] if "HOST" in r["flags"] else r["prefix"]
+                    flags = "".join(flag_map[f] for f in sorted(r["flags"]) if f in flag_map)
+                    rows.append(f"{dst} {r['gateway']} {flags} {r['interface']}")
+                return subprocess.CompletedProcess(argv, 0, "\n".join(rows), "")
+            if argv[0] != policy.ROUTE:
+                env = kwargs["env"]
+                gw_ip = env["VPNGATEWAY"]
+                if env["reason"] == "connect":
+                    old_gw = inet_routes["0.0.0.0/0"]["gateway"]
+                    default_route_file.write_text(old_gw + "\n")
+                    inet_routes["0.0.0.0/0"] = {
+                        "prefix": "0.0.0.0/0", "gateway": env["INTERNAL_IP4_ADDRESS"],
+                        "interface": env["TUNDEV"], "flags": {"UP", "GATEWAY", "STATIC"},
+                    }
+                    inet_routes[gw_ip + "/32"] = {
+                        "prefix": gw_ip + "/32", "gateway": old_gw, "interface": "en0",
+                        "flags": {"UP", "GATEWAY", "HOST", "STATIC"},
+                    }
+                elif env["reason"] == "disconnect":
+                    # Mirror real macOS vpnc-script reset_ipv4_default_route() bug:
+                    if default_route_file.exists() and default_route_file.read_text().strip():
+                        saved = default_route_file.read_text().strip()
+                        inet_routes.pop("0.0.0.0/0", None)
+                        if saved == current_router[0]:
+                            inet_routes["0.0.0.0/0"] = {
+                                "prefix": "0.0.0.0/0", "gateway": saved, "interface": "en0",
+                                "flags": {"UP", "GATEWAY", "STATIC"},
+                            }
+                        default_route_file.unlink()
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            if argv[2] == "add":
+                if "-inet" in argv and argv[4] == "default":
+                    gw = argv[5]
+                    inet_routes["0.0.0.0/0"] = {
+                        "prefix": "0.0.0.0/0", "gateway": gw, "interface": "en0",
+                        "flags": {"UP", "GATEWAY", "STATIC"},
+                    }
+                    return subprocess.CompletedProcess(argv, 0, "", "")
+                prefix = argv[5]
+                inet6_routes[prefix] = {
+                    "prefix": prefix, "gateway": "::1", "interface": "lo0",
+                    "flags": {"UP", "GATEWAY", "STATIC", "REJECT", "PROTO1", "PROTO2"},
+                }
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            if argv[2] == "delete":
+                if "-inet" in argv and argv[4] == "default":
+                    inet_routes.pop("0.0.0.0/0", None)
+                    return subprocess.CompletedProcess(argv, 0, "", "")
+                if "-inet" in argv and "-host" in argv:
+                    inet_routes.pop(argv[5] + "/32", None)
+                    return subprocess.CompletedProcess(argv, 0, "", "")
+                inet6_routes.pop(argv[5], None)
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            # route -n get
+            version = 6 if argv[3] == "-inet6" else 4
+            target = argv[4]
+            if version == 4:
+                if target == current_router[0]:
+                    out = f"destination: {target}\ninterface: en0\nflags: <UP,HOST,DONE,LLINFO>\n"
+                elif target == "192.168.178.1":
+                    # Home router is off-subnet after roaming to campus.
+                    if "0.0.0.0/0" in inet_routes:
+                        out = (f"destination: default\nmask: default\ngateway: {inet_routes['0.0.0.0/0']['gateway']}\n"
+                               "interface: en0\nflags: <UP,GATEWAY,DONE,STATIC>\n")
+                    else:
+                        return subprocess.CompletedProcess(argv, 1, "", "not in table")
+                else:
+                    out = "destination: default\nmask: default\ngateway: 10.1.2.3\ninterface: utun4\nflags: <UP,GATEWAY>\n"
+                return subprocess.CompletedProcess(argv, 0, out, "")
+            out = "destination: ::\nmask: 8000::\ngateway: ::1\ninterface: lo0\nflags: <UP,GATEWAY,REJECT>\n"
+            return subprocess.CompletedProcess(argv, 0, out, "")
+
+        with patch.object(policy, "_run", fake_run), \
+             patch.object(policy.network_dns, "read_global_router",
+                          side_effect=lambda v=4: (current_router[0], "en0") if v == 4 else None):
+            # Case A: Connect at home, roam to campus (DHCP already set default -> 10.223.11.1), disconnect.
+            self.connect(VPNGATEWAY="147.86.3.240")
+            self.assertTrue(default_route_file.exists())
+            current_router[0] = "10.223.11.1"
+            inet_routes["0.0.0.0/0"] = {
+                "prefix": "0.0.0.0/0", "gateway": "10.223.11.1", "interface": "en0",
+                "flags": {"UP", "GATEWAY", "STATIC"},
+            }
+            self.assertEqual(self.script(reason="disconnect", VPNGATEWAY="147.86.3.240"), 0)
+            self.assertFalse(default_route_file.exists())
+            self.assertEqual(inet_routes["0.0.0.0/0"]["gateway"], "10.223.11.1")
+            self.assertNotIn("147.86.3.240/32", inet_routes)
+
+            # Case B: OpenConnect crashes/SIGKILL without running reason=disconnect while default
+            # still points to dead utun4; cleanup_session restores default -> 10.223.11.1 via scutil
+            # and removes redundant same-network IPv4 VPNGATEWAY/32!
+            self.token = policy.new_session()
+            self.env[policy.SESSION_ENV] = self.token
+            self.connect(VPNGATEWAY="147.86.3.240")
+            self.assertEqual(inet_routes["0.0.0.0/0"]["interface"], "utun4")
+            # Simulate kernel dropping utun4 + default route on crash without running disconnect script
+            inet_routes.pop("0.0.0.0/0", None)
+            default_route_file.unlink(missing_ok=True)
+            self.child_alive = False
+            policy.cleanup_session(self.token)
+            self.assertEqual(inet_routes["0.0.0.0/0"]["gateway"], "10.223.11.1")
+            self.assertNotIn("147.86.3.240/32", inet_routes)
+            self.assertEqual(inet6_routes, {})
+
+    def test_cleanup_removes_remaining_routes_even_when_dns_or_one_guard_fails(self):
+        self.connect()
+        self.child_alive = False
+        # Even if remove_dns fails, IPv6 reject guards must NOT be left behind!
+        with patch.object(policy.network_dns, "remove_dns",
+                          side_effect=policy.network_dns.NetworkDNSError("transient scutil error")):
+            with self.assertRaises(policy.NetworkPolicyError):
+                policy.cleanup_session(self.token)
+        self.assertEqual(self.network.routes, {})
+
+        # Even if ::/1 was externally altered, 8000::/1 must still be removed.
+        self.token = policy.new_session()
+        self.env[policy.SESSION_ENV] = self.token
+        self.child_alive = True
+        self.connect()
+        self.network.routes["::/1"]["gateway"] = "2001:db8::1"
+        self.child_alive = False
+        with self.assertRaises(policy.NetworkPolicyError):
+            policy.cleanup_session(self.token)
+        self.assertEqual(set(self.network.routes), {"::/1"})
+
+    def test_cleanup_stale_sessions_removes_orphan_locks_and_invokes_network_restore(self):
+        orphan_lock = self.state_dir / ("f" * 32 + ".lock")
+        self.state_dir.mkdir(mode=0o700, exist_ok=True)
+        orphan_lock.write_text("")
+        orphan_lock.chmod(0o600)
+        # Clean current active test session first so no live helper owns it
+        self.child_alive = False
+        policy.cleanup_session(self.token)
+        with patch.object(policy.network_dns, "cleanup_orphaned_dns", return_value=2) as clean_dns, \
+             patch.object(policy.network_dns, "flush_dns_cache") as flush_dns:
+            policy.cleanup_stale_sessions()
+        self.assertFalse(orphan_lock.exists())
+        clean_dns.assert_called_once_with(set())
+        flush_dns.assert_called_once()
 
 
 if __name__ == "__main__":
